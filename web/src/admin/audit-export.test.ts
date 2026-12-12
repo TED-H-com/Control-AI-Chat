@@ -13,6 +13,7 @@ test('only audit opts into export and the header gate requires canWrite',()=>{
   assert.equal(SCREENS.filter(screen=>screen.exportEndpoint).length,1);
   const source=readFileSync(new URL('GenericScreen.tsx',import.meta.url),'utf8');
   assert.match(source,/screen\.exportEndpoint&&canWrite&&<button/);
+  assert.match(source,/onClick=\{\(\)=>setExportOpen\(true\)\}>\{t\('admin\.export\.title'\)\}/);
   assert.match(source,/exportOpen&&screen\.exportEndpoint&&canWrite&&<AuditExportDialog/);
 });
 
