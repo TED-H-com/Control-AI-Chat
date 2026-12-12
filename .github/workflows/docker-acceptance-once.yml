@@ -70,8 +70,13 @@ jobs:
             exit 1
           fi
           listeners="$(ss -H -tln)"
-          if awk '$4 ~ /:(443|18080)$/ { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
-            echo 'Acceptance requires unused TCP ports 443 and 18080.' >&2
+          if awk '$4 ~ /:18080$/ { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
+            echo 'Acceptance requires unused TCP port 18080.' >&2
+            exit 1
+          fi
+          # Caddy in the harness binds only loopback. Match its existing preflight exactly.
+          if awk '$4 == "127.0.0.1:443" || $4 == "[::1]:443" || $4 == "0.0.0.0:443" || $4 == "[::]:443" || $4 == "*:443" { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
+            echo 'Acceptance requires loopback and wildcard TCP 443 to be unused.' >&2
             exit 1
           fi
       - name: Execute unmodified Docker acceptance harness
