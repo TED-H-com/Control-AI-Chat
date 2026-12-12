@@ -1,0 +1,64 @@
+# One-shot acceptance branch. Do not merge this workflow into main.
+name: Disposable Docker install acceptance (x64)
+
+on:
+  push:
+    branches: [dot/docker-acceptance-ee5c12e-x64]
+    paths: ['.github/workflows/docker-acceptance-once.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-acceptance-ee5c12e-x64
+  cancel-in-progress: true
+
+jobs:
+  install:
+    if: github.repository == 'TED-H-com/Control-AI-Chat'
+    name: Archive install, safe retry, and same-host restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      SOURCE_REVISION: ee5c12eb092bd463475f4cccb2208acc12484835
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ee5c12eb092bd463475f4cccb2208acc12484835
+          path: source
+          persist-credentials: false
+      - name: Verify runner and exact source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          test -z "${DOCKER_HOST:-}"
+          test -z "${DOCKER_CONTEXT:-}"
+          test "$(docker context show)" = default
+          test "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" = unix:///var/run/docker.sock
+          test -z "$(docker ps -aq)"
+          printf 'Acceptance source: %s; runner: %s %s; architecture: %s\n' "$SOURCE_REVISION" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(uname -m)"
+          docker version --format 'Docker Engine: {{.Server.Version}}'
+          docker compose version
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          test -n "$docker_root"
+          export LC_ALL=C
+          for path in "$PWD" /tmp "$docker_root"; do
+            df -Pk "$path" | awk 'NR == 2 { printf "Filesystem %s has %s KiB free\n",$1,$4; ok=($4 ~ /^[0-9]+$/ && $4 >= 10485760) } END { exit !ok }'
+          done
+          clock="$(timedatectl show --property=NTPSynchronized --value)"
+          printf 'Time synchronized: %s\n' "$clock"
+          test "$clock" = yes
+          listeners="$(ss -H -tln)"
+          if awk '$4 ~ /:(443|18080)$/ { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
+            echo 'Acceptance requires unused TCP ports 443 and 18080.' >&2
+            exit 1
+          fi
+      - name: Execute unmodified Docker acceptance harness
+        run: bash scripts/clean-install-e2e.sh
