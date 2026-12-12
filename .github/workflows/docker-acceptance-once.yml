@@ -53,8 +53,22 @@ jobs:
             df -Pk "$path" | awk 'NR == 2 { printf "Filesystem %s has %s KiB free\n",$1,$4; ok=($4 ~ /^[0-9]+$/ && $4 >= 10485760) } END { exit !ok }'
           done
           clock="$(timedatectl show --property=NTPSynchronized --value)"
+          if [ "$clock" != yes ]; then
+            echo 'Waiting for the disposable VM to synchronize through its configured time service.'
+            if [ "$(timedatectl show --property=NTP --value)" != yes ]; then
+              sudo -n timedatectl set-ntp true
+            fi
+            for attempt in {1..24}; do
+              clock="$(timedatectl show --property=NTPSynchronized --value)"
+              [ "$clock" != yes ] || break
+              sleep 5
+            done
+          fi
           printf 'Time synchronized: %s\n' "$clock"
-          test "$clock" = yes
+          if [ "$clock" != yes ]; then
+            timedatectl status
+            exit 1
+          fi
           listeners="$(ss -H -tln)"
           if awk '$4 ~ /:(443|18080)$/ { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
             echo 'Acceptance requires unused TCP ports 443 and 18080.' >&2
