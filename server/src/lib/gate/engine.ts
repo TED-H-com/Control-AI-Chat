@@ -8,6 +8,15 @@ import {maskWithoutVault} from './vault.js';
 import type {Detector,DetectorMatch,GateContext,GateDisposition,GateEngine,GateEngineOptions,GateVerdict} from './types.js';
 
 export const POSTFLIGHT_STREAM_HOLDBACK_CODE_POINTS=2048;
+
+// Match JavaScript string iteration without allocating an array for each part.
+function countCodePoints(text:string):number {
+  let count=0;
+  for(let offset=0;offset<text.length;count++) {
+    offset+=(text.codePointAt(offset)??0)>0xffff?2:1;
+  }
+  return count;
+}
 function disposition(pass:GateContext['pass'],action:GateVerdict['action'],confirmed:boolean):GateDisposition{if(pass==='postflight')return action==='block'||action==='require_approval'?'blocked':'release_to_user';if(action==='require_approval')return'pending_approval';if(action==='block')return'blocked';if(action==='warn'&&!confirmed)return'await_user_confirmation';return'allow_provider_call'}
 
 async function runDetector(detector:Detector,context:GateContext,audit?:GateEngineOptions['audit']):Promise<{matches:readonly DetectorMatch[];degraded:boolean;codes:readonly string[]}>{
@@ -28,7 +37,7 @@ export class DefaultGateEngine implements GateEngine {
   async evaluate(context:GateContext):Promise<GateVerdict>{
    try{
     const totalStart=performance.now();if(context.policySnapshot.tenantId!==context.subject.tenantId)throw new Error('gate_tenant_mismatch');let aggregate=0;
-    for(const part of context.parts){const size=Array.from(part.text).length;if(size>this.maxPart||(aggregate+=size)>this.maxAggregate)throw new Error('gate_input_too_large');if(!part.id)throw new Error('gate_part_id_required')}
+    for(const part of context.parts){const size=countCodePoints(part.text);if(size>this.maxPart||(aggregate+=size)>this.maxAggregate)throw new Error('gate_input_too_large');if(!part.id)throw new Error('gate_part_id_required')}
     const deterministicStart=performance.now(),matches:DetectorMatch[]=[],codes:string[]=[];let degraded=false,semanticUs=0;
     for(const detector of this.detectors){if(!detector.supportedPasses.has(context.pass))continue;const started=performance.now(),result=await runDetector(detector,context,this.options.audit);if(detector.stage>=100)semanticUs+=Math.round((performance.now()-started)*1000);matches.push(...result.matches);codes.push(...result.codes);degraded ||= result.degraded;if(detector.stage<100&&['block','require_approval'].includes(strongestAction(matches)))continue}
     const deterministicUs=Math.round((performance.now()-deterministicStart)*1000)-semanticUs,unique=deduplicateMatches(matches),action=strongestAction(unique),confirmed=action==='warn'&&Boolean(context.confirmedWarningToken),finalDisposition=disposition(context.pass,action,confirmed);let providerParts:readonly typeof context.parts[number][]|null=null,displayParts:readonly typeof context.parts[number][]|null=null,redactions:GateVerdict['redactions']=[],masks:GateVerdict['masks']=[],vaultUs=0;
