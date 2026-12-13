@@ -94,7 +94,13 @@ git clone --quiet --no-hardlinks --no-checkout -- "$src" "$repo"
 # Unnecessary to retain even a local origin in the disposable deployment.
 git -C "$repo" remote remove origin
 checkout() {
-  git -C "$repo" switch --quiet --detach "$1"
+  # Git honors umask for tracked modes. Docker copies the package manifest to a non-root runtime.
+  (umask 022; git -C "$repo" switch --quiet --detach "$1")
+  test "$(stat -c %a "$repo")" = 700
+  test "$(stat -c %a "$repo/server")" = 755
+  test "$(stat -c %a "$repo/server/package.json")" = 644
+  if [ -f "$repo/.env" ]; then test "$(stat -c %a "$repo/.env")" = 600; fi
+  printf 'Checkout source verified: revision=%s fixture-root=0700 server-directory=0755 manifest=0644\n' "$1"
   test "$(git -C "$repo" rev-parse HEAD)" = "$1"
   test -z "$(git -C "$repo" status --porcelain --untracked-files=all)"
 }
@@ -111,6 +117,7 @@ password=$(sed -n 's/^Password: //p' <<<"$install_output")
 test -n "$password"
 unset install_output
 grep -Fxq "COMPOSE_PROJECT_NAME=$project" "$repo/.env"
+test "$(stat -c %a "$repo/.env")" = 600
 cat > "$root/Caddyfile" <<'CADDY'
 {
   admin off
@@ -123,6 +130,8 @@ https://localhost {
   }
 }
 CADDY
+# This bind-mounted fixture contains no secrets and must be readable in the dropped-capability proxy.
+chmod 0644 "$root/Caddyfile"
 docker run -d --name "$proxy" --network host --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges:true --tmpfs /config --tmpfs /data \
   -v "$root/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -151,6 +160,15 @@ actual_image() {
   label=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")
   test "$label" = "$1"
   [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
+  compose exec -T app node -e '
+    const fs = require("node:fs");
+    if (process.getuid() === 0) process.exit(1);
+    const path = "/app/server/package.json";
+    fs.accessSync(path, fs.constants.R_OK);
+    const mode = fs.statSync(path).mode & 0o777;
+    if (mode !== 0o644) process.exit(1);
+    console.error("Runtime package is readable by the non-root service user at mode 0644");
+  ' >&2
   printf '%s\n' "$image"
 }
 login() {
@@ -190,6 +208,7 @@ pre_audit=$(integrity)
 test "$pre_audit" -gt 0
 pre_event=$(project_audit_id "$project_id")
 install -m600 "$repo/.env" "$root/deployment.env"
+test "$(stat -c %a "$root/deployment.env")" = 600
 compose stop app
 compose run --rm --no-deps -T --entrypoint tar app -C /data -czf - . > "$root/data.tar.gz"
 (cd "$root" && sha256sum deployment.env data.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
