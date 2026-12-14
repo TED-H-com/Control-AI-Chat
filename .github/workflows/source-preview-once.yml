@@ -1,0 +1,93 @@
+# One-shot acceptance branch. Do not merge this workflow into main.
+name: Exact named source preview acceptance (x64)
+
+on:
+  push:
+    branches: [dot/source-preview-ee5c12e-x64]
+    paths: ['.github/workflows/source-preview-once.yml', '.github/rehearsals/preview-acceptance.py']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-preview-ee5c12e-x64
+  cancel-in-progress: true
+
+jobs:
+  install:
+    if: github.repository == 'TED-H-com/Control-AI-Chat'
+    name: Exact source preview install, safe retry, and same-host restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      SOURCE_REVISION: ee5c12eb092bd463475f4cccb2208acc12484835
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ee5c12eb092bd463475f4cccb2208acc12484835
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: rehearsal
+          persist-credentials: false
+          sparse-checkout: .github/rehearsals
+      - name: Verify runner and exact source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          test -z "${DOCKER_HOST:-}"
+          test -z "${DOCKER_CONTEXT:-}"
+          test "$(docker context show)" = default
+          test "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" = unix:///var/run/docker.sock
+          test -z "$(docker ps -aq)"
+          printf 'Acceptance source: %s; runner: %s %s; architecture: %s\n' "$SOURCE_REVISION" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(uname -m)"
+          docker version --format 'Docker Engine: {{.Server.Version}}'
+          docker compose version
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          test -n "$docker_root"
+          export LC_ALL=C
+          for path in "$PWD" /tmp "$docker_root"; do
+            df -Pk "$path" | awk 'NR == 2 { printf "Filesystem %s has %s KiB free\n",$1,$4; ok=($4 ~ /^[0-9]+$/ && $4 >= 10485760) } END { exit !ok }'
+          done
+          clock="$(timedatectl show --property=NTPSynchronized --value)"
+          if [ "$clock" != yes ]; then
+            echo 'Waiting for the disposable VM to synchronize through its configured time service.'
+            if [ "$(timedatectl show --property=NTP --value)" != yes ]; then
+              sudo -n timedatectl set-ntp true
+            fi
+            for attempt in {1..24}; do
+              clock="$(timedatectl show --property=NTPSynchronized --value)"
+              [ "$clock" != yes ] || break
+              sleep 5
+            done
+          fi
+          printf 'Time synchronized: %s\n' "$clock"
+          if [ "$clock" != yes ]; then
+            timedatectl status
+            exit 1
+          fi
+          listeners="$(ss -H -tln)"
+          if awk '$4 ~ /:(443|18080)$/ { occupied=1 } END { exit !occupied }' <<<"$listeners"; then
+            echo 'Acceptance requires unused TCP ports 443 and 18080.' >&2
+            exit 1
+          fi
+      - name: Verify exact named bytes and run Docker acceptance
+        run: |
+          set -euo pipefail
+          umask 022
+          git --version
+          gzip --version | sed -n '1p'
+          stage="$(mktemp -d "${RUNNER_TEMP:?}/control-preview.XXXXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          archive="$stage/control-ai-chat-ee5c12e-source-preview.tar.gz"
+          git archive --format=tar --prefix=control-ai-chat/ "$SOURCE_REVISION" | gzip -n >"$archive"
+          python3 ../rehearsal/.github/rehearsals/preview-acceptance.py "$PWD" "$archive" --run
