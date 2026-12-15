@@ -1,0 +1,61 @@
+# Candidate infrastructure probe only. Do not merge into main.
+name: Replacement-host substrate preflight (x64)
+on:
+  push:
+    branches: [dot/replacement-host-preflight-x64]
+    paths: ['.github/workflows/replacement-host-preflight-once.yml']
+
+permissions: {}
+
+jobs:
+  preflight:
+    if: github.repository == 'TED-H-com/Control-AI-Chat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Probe disposable runner without changing its configuration
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+          test "$(docker context show)" = default
+          test "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" = unix:///var/run/docker.sock
+          test -z "$(docker ps -aq)"
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          test -n "$docker_root"
+          printf 'runner=%s image=%s arch=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(uname -m)"
+          df -Pk "$RUNNER_TEMP" "$docker_root"
+          awk '/^MemAvailable:/ {print "available_memory_kib=" $2}' /proc/meminfo
+          echo "available_vcpus=$(nproc)"
+          for command in qemu-system-x86_64 qemu-img cloud-localds; do
+            if command -v "$command" >/dev/null; then printf '%s available\n' "$command"; else printf '%s absent\n' "$command"; fi
+          done
+          # No package installs, source checkout, credential access, or guest image downloads.
+          # Open KVM and allocate one empty VM/vCPU in the kernel, then close both immediately.
+          sudo -n python3 - <<'PY'
+          import fcntl
+          import os
+          fds = []
+          try:
+              fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+              fds.append(fd)
+              version = fcntl.ioctl(fd, 0xAE00, 0)
+              if version != 12:
+                  raise SystemExit(f"replacement-substrate: unsupported-kvm-api={version}")
+              vm = fcntl.ioctl(fd, 0xAE01, 0)
+              fds.append(vm)
+              vcpu = fcntl.ioctl(vm, 0xAE41, 0)
+              fds.append(vcpu)
+          except OSError as error:
+              print(f"replacement-substrate: kvm-unavailable errno={error.errno}")
+          else:
+              print("replacement-substrate: kvm-api-12-vcpu-created")
+          finally:
+              for fd in reversed(fds):
+                  os.close(fd)
+          PY
+          echo 'replacement-substrate: probe-complete; no guest boot or recovery performed'
