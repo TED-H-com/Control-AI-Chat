@@ -1,0 +1,32 @@
+# Execution-only; never merge into main.
+name: Synthetic isolated guest backup restore (x64)
+on:
+  push:
+    branches: [dot/replacement-recovery-x64]
+    paths:
+      - '.github/workflows/replacement-recovery-x64.yml'
+      - '.github/rehearsals/replacement/**'
+permissions:
+  contents: read
+jobs:
+  replacement-recovery:
+    if: github.repository == 'TED-H-com/Control-AI-Chat' && github.ref == 'refs/heads/dot/replacement-recovery-x64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/rehearsals/replacement
+          path: rehearsal
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ee5c12eb092bd463475f4cccb2208acc12484835
+          fetch-depth: 0
+          persist-credentials: false
+          path: product
+      - name: Verify exact public recovery on separate guest Docker
+        shell: bash
+        run: bash rehearsal/.github/rehearsals/replacement/replacement-recovery-x64.sh product
+
