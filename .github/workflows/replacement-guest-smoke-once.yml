@@ -1,0 +1,21 @@
+# Execution-only; never merge into main.
+name: Replacement Linux guest qualification (x64)
+on:
+  push:
+    branches: [dot/replacement-guest-smoke-x64]
+    paths: ['.github/workflows/replacement-guest-smoke-once.yml', '.github/rehearsals/replacement-guest-smoke.sh']
+permissions:
+  contents: read
+jobs:
+  guest:
+    if: github.repository == 'TED-H-com/Control-AI-Chat'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/rehearsals
+      - name: Verify the guest boot and its empty independent Docker daemon
+        run: bash .github/rehearsals/replacement-guest-smoke.sh
