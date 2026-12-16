@@ -219,15 +219,41 @@ elif [[ $action == restore ]]; then
     guest_daemon=$9
     source_boot=${10}
     source_daemon=${11}
+    phase=target-image-pin-format
     [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
+    phase=target-guest-attestation
+    test "$(cat /proc/sys/kernel/random/boot_id)" = "$guest_boot"
+    test "$guest_boot" != "$source_boot"
+    actual_daemon=$(docker info --format '{{.ID}}' 2>/dev/null)
+    test -n "$actual_daemon"
+    test "$actual_daemon" = "$guest_daemon"
+    test "$actual_daemon" != "$source_daemon"
+    phase=target-empty-containers
     empty_docker ps -aq
+    phase=target-empty-volumes
     empty_docker volume ls -q
-    docker image inspect "$caddy" >/dev/null
+    phase=target-prestaged-caddy
+    docker image inspect "$caddy" >/dev/null 2>&1
+    phase=target-original-image-absent
     if docker image inspect "$image" >/dev/null 2>&1; then die; fi
+    phase=target-env-identical
     cmp -s "$repo/.env" "$payload/deployment.env"
-    docker image load < "$payload/app-image.tar" >/dev/null
-    test "$(docker image inspect --format '{{.Id}}' "$project-app:latest")" = "$image"
-    compose create --no-build --pull never app >/dev/null
+    phase=target-image-load
+    docker image load < "$payload/app-image.tar" >/dev/null 2>&1
+    phase=target-image-tag-present
+    loaded_id=$(docker image inspect --format '{{.Id}}' "$project-app:latest" 2>/dev/null)
+    phase=target-image-tag-id
+    if [ "$loaded_id" != "$image" ]; then
+        if docker image inspect "$image" >/dev/null 2>&1; then
+            printf 'target loaded image: source ID resolves, fixture tag has a different ID\n' >&2
+        else
+            printf 'target loaded image: fixture tag exists, source ID does not resolve\n' >&2
+        fi
+        die
+    fi
+    phase=target-compose-create
+    compose create --no-build --pull never app >/dev/null 2>&1
+    phase=target-resolved-mount-guard
     /usr/bin/python3 "$kit/verify-recovery-target.py" --repo "$repo" --project "$project" --source "$source_rev" \
         --image "$image" --guest-boot "$guest_boot" --guest-daemon "$guest_daemon" \
         --source-boot "$source_boot" --source-daemon "$source_daemon"
