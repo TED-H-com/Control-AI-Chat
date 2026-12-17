@@ -152,8 +152,6 @@ write_files:
       dpkg --compare-versions "$engine" ge 28.0.0
       dpkg --compare-versions "${compose#v}" ge 2.24.4
       python3 --version >/dev/null
-      phase=caddy-prestage
-      docker pull caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648 >/dev/null
       phase=space
       root_free=$(df -Pk / | awk 'NR==2 {print $4}')
       docker_free=$(df -Pk "$root" | awk 'NR==2 {print $4}')
@@ -212,14 +210,81 @@ ssh_guest() {
         -o GlobalKnownHostsFile=/dev/null -o HostKeyAlgorithms=ssh-ed25519 \
         -o ForwardAgent=no -o ClearAllForwardings=yes recovery@127.0.0.1 "$@"
 }
-ssh_guest bash -se -- "$guest_boot" "$guest_daemon" "$caddy" <<'GUEST'
+cat > "$run_dir/store-reader" <<'STORE'
+set -euo pipefail
+version=$(docker version --format '{{.Server.Version}} {{.Server.APIVersion}}')
+[[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+[\ +a-zA-Z0-9.~:-]*\ [0-9]+[.][0-9]+$ ]]
+read -r server api <<<"$version"
+[[ $server =~ ^[0-9a-zA-Z.+~:-]+$ && $api =~ ^[0-9]+\.[0-9]+$ ]]
+driver=$(docker info --format '{{.Driver}}')
+marker=$(docker info --format '{{json .DriverStatus}}' | jq -er '
+  [(. // [])[] | select(.[0]=="driver-type") | .[1]]
+  | if . == [] then "none" elif .==["io.containerd.snapshotter.v1"] then "containerd-snapshotter" else error("unsupported marker") end')
+case "$driver:$marker" in
+  overlay2:none) store=classic;;
+  overlayfs:containerd-snapshotter) store=containerd;;
+  *) exit 1;;
+esac
+printf '%s %s %s %s %s\n' "$server" "$api" "$driver" "$marker" "$store"
+STORE
+phase=source-store
+source_profile=$(bash "$run_dir/store-reader")
+read -r server api driver marker expected <<<"$source_profile"
+test "$expected" = classic
+printf 'source Docker server=%s api=%s driver=%s storage-marker=%s\n' "$server" "$api" "$driver" "$marker"
+test "$host_boot" != "$guest_boot"
+test "$host_daemon" != "$guest_daemon"
+phase=guest-store-selection
+ssh_guest 'umask 077; mkdir -m700 probe; cat > probe/store-reader' < "$run_dir/store-reader"
+guest_profile=$(ssh_guest bash -se -- "$guest_boot" "$guest_daemon" "$expected" <<'GUEST'
+set -euo pipefail
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$1"
+test "$(docker info --format '{{.ID}}')" = "$2"
+images=$(docker image ls -aq); test -z "$images"
+containers=$(docker ps -aq); test -z "$containers"
+volumes=$(docker volume ls -q); test -z "$volumes"
+before=$(bash probe/store-reader)
+if [[ $before != *" $3" ]]; then
+    case "$3" in classic) value=false;; containerd) value=true;; *) exit 1;; esac
+    sudo -n bash -s -- "$value" <<'SET_STORE'
+set -euo pipefail
+umask 077
+cfg=/etc/docker/daemon.json
+test ! -L "$cfg"
+temp=$(mktemp /etc/docker/.probe-config.XXXXXXXX)
+trap 'rm -f -- "$temp"' EXIT
+if [ -f "$cfg" ]; then input=$cfg; else input=/dev/stdin; fi
+printf '{}\n' | jq --argjson use "$1" '.features["containerd-snapshotter"]=$use' "$input" > "$temp"
+dockerd --validate --config-file "$temp" >/dev/null 2>&1
+mv -- "$temp" "$cfg"
+systemctl restart docker
+SET_STORE
+fi
+after=$(bash probe/store-reader)
+[[ $after == *" $3" ]]
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$1"
+test "$(docker info --format '{{.ID}}')" = "$2"
+printf '%s\n' "$after"
+GUEST
+)
+read -r server api driver marker measured <<<"$guest_profile"
+test "$expected" = "$measured"
+printf 'guest Docker server=%s api=%s driver=%s storage-marker=%s\n' "$server" "$api" "$driver" "$marker"
+
+phase=guest-caddy-prestage
+ssh_guest bash -se -- "$guest_boot" "$guest_daemon" "$caddy" "$expected" <<'GUEST'
 umask 077
 empty_docker() { local got; got=$(docker "$@"); test -z "$got"; }
 test "$(cat /proc/sys/kernel/random/boot_id)" = "$1"
 test "$(docker info --format '{{.ID}}')" = "$2"
 empty_docker ps -aq
 empty_docker volume ls -q
+[[ $(bash probe/store-reader) == *" $4" ]]
+docker pull "$3" >/dev/null 2>&1
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$3")" = linux/amd64
+ref_digest=${3##*@}
+docker image inspect --format '{{json .RepoDigests}}' "$3" |
+    jq -e --arg digest "$ref_digest" 'any(.[]; endswith("@" + $digest))' >/dev/null
 /usr/bin/python3 -c 'import cryptography'
 mkdir -m700 recovery recovery/kit recovery/runtime
 # Deny new guest host and forwarded container egress over the QEMU uplink,
@@ -236,6 +301,8 @@ for name in recovery-app-fixture.sh recovery-envelope.py verify-recovery-target.
     ssh_guest "umask 077; cat > recovery/kit/$name" < "$kit/$name"
 done
 
+phase=source-store-recheck
+[[ $(bash "$run_dir/store-reader") == "$source_profile" ]]
 phase=source-checkout-fixture
 test "$(timedatectl show --property=NTPSynchronized --value)" = yes
 repo=$run_dir/$project
@@ -285,6 +352,9 @@ target_boot=$4
 target_daemon=$5
 original_boot=$6
 original_daemon=$7
+[[ $(bash probe/store-reader) == *" classic" ]]
+test "$(cat /proc/sys/kernel/random/boot_id)" = "$target_boot"
+test "$(docker info --format '{{.ID}}')" = "$target_daemon"
 root=$HOME/recovery
 target=$root/$project
 (umask 022; git clone --quiet --no-checkout -- "$root/source.bundle" "$target")
@@ -299,10 +369,10 @@ install -m600 "$root/payload/deployment.env" "$target/.env"
 bash "$root/kit/recovery-app-fixture.sh" restore "$target" "$root/runtime" "$project" \
     "$root/payload" "$image" "$root/kit" "$target_boot" "$target_daemon" "$original_boot" "$original_daemon"
 test "$root" = /home/recovery/recovery
-rm -rf -- "$root"
+rm -rf -- "$root" "$HOME/probe"
 test ! -e "$root"
+test ! -e "$HOME/probe"
 GUEST
 if systemctl is-active --quiet docker.socket || systemctl is-active --quiet docker.service; then exit 1; fi
 if docker info >/dev/null 2>&1; then exit 1; fi
 complete=1
-
