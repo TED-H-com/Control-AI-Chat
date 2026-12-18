@@ -10,6 +10,7 @@ if(!executablePath){
 
 const base=process.env.BASE??'http://127.0.0.1:4177';
 const out=process.env.OUT??fileURLToPath(new URL('../visual-audit-output/',import.meta.url));
+const warningOnly=process.env.WARNING_ONLY==='1';
 const liveGateOnly=process.env.LIVE_GATE_ONLY==='1';
 const phraseOnly=process.env.PHRASE_ONLY==='1';
 const focusOnly=process.env.FOCUS_ONLY==='1';
@@ -725,7 +726,7 @@ const forbiddenLiveGateText=['SERVER-TEXT-SENTINEL','Blocked by policy','Approva
 
 async function liveGateChecks(){
   const mode='light',density='comfortable';
-  for(const locale of locales)for(const viewport of [viewports[2],viewports[0]])for(const kind of ['block','warn','approval','response-block','provider-refusal','provider-outage','rate-limit','proxy-502']){
+  for(const locale of locales)for(const viewport of [viewports[2],viewports[0]])for(const kind of (warningOnly?['warn']:['block','warn','approval','response-block','provider-refusal','provider-outage','rate-limit','proxy-502'])){
     const shot=[locale,mode,density,viewport.name,'live-gate',kind].join('-'),failures=[],caseErrors={console:[],page:[],request:[],api:[]};
     const check=(condition,message,data)=>{if(!condition){const failure={message,data};failures.push(failure);report.failures.push({shot,...failure})}};
     const runId=`live-${kind}`,assistantId=`assistant-${kind}`;
@@ -754,10 +755,14 @@ async function liveGateChecks(){
       if(url.pathname==='/api/v1/me/preferences')return respond({...preference,density,colorMode:mode,locale});
       if(url.pathname.startsWith('/api/v1/chat/runs')&&request.method()==='POST'){
         chatRequests.push({path:url.pathname,body:request.postDataJSON(),key:request.headers()['idempotency-key']});
-        if(chatRequests.length>1)return route.fulfill({status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8'},body:`id: 1\nevent: run.status\ndata: ${JSON.stringify({runId:'retry-run',status:'awaiting_confirmation'})}\n\n`});
+        if(kind!=='warn'&&chatRequests.length>1)return route.fulfill({status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8'},body:`id: 1\nevent: run.status\ndata: ${JSON.stringify({runId:'retry-run',status:'awaiting_confirmation'})}\n\n`});
         if(kind==='rate-limit')return route.fulfill({status:429,contentType:'application/json',body:JSON.stringify({error:{code:'RATE_LIMITED',message:'SERVER-TEXT-SENTINEL',requestId:'visual-live-gate',retryable:true}})});
         if(kind==='proxy-502')return route.fulfill({status:502,contentType:'text/plain',body:'SERVER-TEXT-SENTINEL'});
         return route.fulfill({status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache'},body});
+      }
+      if(kind==='warn'&&url.pathname.startsWith('/api/v1/gate/confirmations/')&&request.method()==='POST'){
+        chatRequests.push({path:url.pathname,body:request.postDataJSON()});
+        return route.fulfill({status:200,contentType:'text/event-stream',body:`id: 1\nevent: run.cancelled\ndata: ${JSON.stringify({runId})}\n\n`});
       }
       if(kind==='approval'&&url.pathname===`/api/v1/chat/runs/${runId}`&&request.method()==='GET')return respond({run:{...run,status:'awaiting_approval'}});
       return routeApi(route);
@@ -775,6 +780,30 @@ async function liveGateChecks(){
       const retryable=['provider-outage','rate-limit','proxy-502'].includes(kind),retryButton=target.getByRole('button',{name:liveGateText[locale].retry,exact:true}),retryButtons=await retryButton.count();check(retryButtons===(retryable?1:0),'Retry presence did not match the failure rule',{locale,kind,retryButtons});
       if(kind!=='warn'){const boxes=await livePage.evaluate(selector=>{const card=document.querySelector(selector),composer=document.querySelector('.ui-composer-dock');if(!card||!composer)return null;return{cardBottom:card.getBoundingClientRect().bottom,composerTop:composer.getBoundingClientRect().top};},selector);check(boxes&&boxes.cardBottom<=boxes.composerTop,'the whole live card is not above the composer',{locale,kind,boxes});}
       await livePage.screenshot({path:`${out}/${shot}.png`,fullPage:false,animations:'disabled'});
+      if(kind==='warn'){
+        const composer=livePage.locator('.ui-composer textarea'),back=target.locator('footer button').first(),confirm=target.locator('footer button').last();
+        const focused=locator=>locator.evaluate(element=>element===document.activeElement);
+        const confirmations=()=>chatRequests.filter(request=>request.path.startsWith('/api/v1/gate/confirmations/'));
+        check(await focused(back),'warning did not focus Go back');
+        await livePage.keyboard.press('Tab');check(await focused(confirm),'Tab did not reach Send anyway');
+        await livePage.keyboard.press('Tab');check(await focused(back),'Tab did not wrap to Go back');
+        await livePage.keyboard.press('Shift+Tab');check(await focused(confirm),'Shift+Tab did not wrap to Send anyway');
+        await livePage.keyboard.press('Shift+Tab');check(await focused(back),'Shift+Tab did not reach Go back');
+        await composer.evaluate(element=>element.focus());
+        check(await focused(back),'background composer accepted focus during warning');
+        await livePage.keyboard.press('Escape');
+        await target.waitFor({state:'hidden',timeout:1500});
+        await livePage.waitForFunction(()=>document.activeElement?.matches('.ui-composer textarea'));
+        check(await composer.inputValue()==='Exercise live gate warn.','Escape did not restore the original draft');
+        check(confirmations().length===0&&chatRequests.length===1,'Escape issued an unexpected request',chatRequests);
+        await livePage.locator('.ui-send-button').click();
+        await target.waitFor({state:'visible',timeout:4000});
+        await confirm.focus();
+        await livePage.keyboard.press('Enter');
+        await target.waitFor({state:'hidden',timeout:1500});
+        await livePage.waitForLoadState('networkidle');
+        check(confirmations().length===1&&confirmations()[0].path==='/api/v1/gate/confirmations/confirmation-token'&&confirmations()[0].body?.confirmed===true&&chatRequests.length===3,'deliberate confirmation did not send exactly one expected request',chatRequests);
+      }
       if(retryable){await retryButton.click();for(let attempt=0;attempt<40&&chatRequests.length<2;attempt++)await livePage.waitForTimeout(25);const [first,retried]=chatRequests;check(Boolean(retried),'Retry sent no request',{locale,kind,chatRequests});if(retried){const regenerate=kind==='provider-outage';check(retried.path===(regenerate?'/api/v1/chat/runs/regenerate':'/api/v1/chat/runs'),'Retry used the wrong path',{kind,retried});check((regenerate?retried.body.messageId===assistantId:!('messageId' in retried.body)),'Retry used the wrong messageId',{kind,retried});check(regenerate||kind==='rate-limit'?retried.key!==first.key:retried.key===first.key,'Retry used the wrong idempotency identity',{kind,first,retried});}}
       if(kind==='rate-limit')caseErrors.console=caseErrors.console.filter(message=>!message.includes('429 (Too Many Requests)'));
       if(kind==='proxy-502')caseErrors.console=caseErrors.console.filter(message=>!message.includes('502 (Bad Gateway)'));
@@ -783,7 +812,7 @@ async function liveGateChecks(){
     }catch(error){check(false,'live gate check failed',{locale,kind,error:String(error)});report.shots.push({name:shot,detail:{locale,kind,selector},errors:caseErrors,failures})}
     finally{await liveContext.close()}
   }
-  await bottomPinChecks();
+  if(!warningOnly)await bottomPinChecks();
 }
 
 async function bottomPinChecks(){
@@ -1515,7 +1544,7 @@ try{
   else if(chatTransitionLoops>0)await chatTransitionLoop();
   else if(chatVisibilityLoops>0)await chatVisibilityLoop();
   else if(phraseOnly)await japanesePhraseBreakCheck();
-  else if(liveGateOnly)await liveGateChecks();
+  else if(liveGateOnly||warningOnly)await liveGateChecks();
   else{
   for(const locale of locales)for(const viewport of [viewports[0],viewports[2]])for(const kind of ['setup','reset-password','forgot-password'])await publicCredentialShot(locale,viewport,kind);
   for(const locale of locales)for(const viewport of [viewports[0],viewports[2]])for(const kind of ['setup','reset-password'])await publicCredentialShot(locale,viewport,kind,'tokenless');
