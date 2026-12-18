@@ -36,6 +36,16 @@ test "$checkout_free_kb" -ge 10485760
 test "$docker_free_kb" -ge 10485760
 ```
 
+The installer checks the checkout and `DockerRootDir`, not a separate containerd image store.
+Record the active image storage backend from the Docker daemon used by Compose. If that backend
+is containerd, identify its persistent storage path from the effective configuration of the
+containerd instance used by that daemon. Check the filesystem and available space at that path,
+even if it shares a filesystem with one of the two checks above. Include compressed layers,
+unpacked layers, and build or restore staging in the capacity assessment.
+[Docker's containerd storage guide](https://docs.docker.com/engine/storage/containerd/#disk-space-usage)
+explains why moving `DockerRootDir` alone does not move this storage. An unverified storage path
+or filesystem leaves the sizing gate open; a successful installer exit does not close it.
+
 Ten gibibytes is only an installation floor for checkout, image-build, and startup headroom. It is
 not a production capacity claim. Before go-live, the customer or partner MUST record a capacity
 plan covering at least:
@@ -163,6 +173,30 @@ customer's retention policy. Before hand-off, a restore MUST be exercised on a n
 and must pass database `quick_check`, readiness, the external HTTPS smoke test, an authenticated
 page fetch, audit-chain verification, one retained attachment check when attachments exist, and
 one configured provider check without replacing its credential when a provider is configured.
+
+### Replacement-host recovery record
+
+Keep a separate record associated with the protected backup. Do not add it to the two-file
+checksum manifest or include secrets. Record the snapshot time in UTC, backup record identifier,
+exact installed source revision (and archive SHA-256 if installed from an archive), the running
+application image identity and platform, the pinned Caddy reference, an approved way to retrieve
+the required images, and the customer's recovery owner. If an image archive is retained, record
+its checksum separately. A mutable tag or a rebuild from the same source is not evidence of
+identical image contents.
+
+Before writing to the replacement volume, verify the backup and deployment identity using the
+linked restore procedure, and verify the intended images and platform resolve on the target
+daemon against the recovery record. Do not proceed on a tag match alone or silently substitute a
+different image or storage backend. If the recorded identity cannot be established, stop and
+qualify the alternate recovery path separately.
+
+Record application/data recovery separately from ingress and provider acceptance. An isolated
+restore using synthetic data and internal HTTPS without normal certificate validation does not
+pass the public HTTPS gate. Before returning traffic to a replacement host, separately verify
+the selected ingress with normal certificate validation, authenticated access, and the applicable
+provider check. A restored snapshot is not evidence that later access changes, retention holds,
+or model spending have been reconciled. Keep those boundaries closed until the responsible owners
+complete their checks. Record any untested boundary as open.
 
 ## 8. Acceptance gates
 
