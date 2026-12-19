@@ -1,0 +1,97 @@
+name: Warning keyboard smoke trial
+
+on:
+  push:
+    branches: [dot/warning-browser-smoke-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Pinned Chromium warning baseline and candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install the lockfile-matched Chromium headless shell
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/warning-browser"
+          ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
+          mapfile -t shells < <(find "$PLAYWRIGHT_BROWSERS_PATH" -type f \( -name headless_shell -o -name chrome-headless-shell \))
+          test "${#shells[@]}" -eq 1
+          test -x "${shells[0]}"
+          echo "CHROMIUM_PATH=${shells[0]}" >> "$GITHUB_ENV"
+          "${shells[0]}" --version
+      - name: Compare baseline and candidate using one browser harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=ee5c12eb092bd463475f4cccb2208acc12484835
+          candidate=d1ce8a83e0e9bc1f5a4df2a15a1ff6984c29e047
+          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git rev-parse "$candidate^")" = "$base"
+          test "$(git diff --name-only "$candidate" HEAD)" = '.github/workflows/warning-browser-smoke-trial.yml'
+          git diff --exit-code "$base" "$candidate" -- web/package-lock.json web/package.json
+          root="$RUNNER_TEMP/warning-smoke"
+          mkdir -p "$root/old"
+          git archive "$base" | tar -x -C "$root/old"
+          cp web/scripts/visual-audit.mjs "$root/old/web/scripts/visual-audit.mjs"
+          ln -s "$GITHUB_WORKSPACE/web/node_modules" "$root/old/web/node_modules"
+          run_case() (
+            cd "$1"
+            local label="$2" port="$3" status=0 ready=0
+            mkdir "$root/$label"
+            npm run build
+            ./node_modules/.bin/vite preview --host 127.0.0.1 --port "$port" --strictPort > "$root/$label/preview.log" 2>&1 &
+            local pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+            for attempt in {1..40}; do
+              kill -0 "$pid"
+              if curl -fsS --max-time 1 "http://127.0.0.1:$port/" >/dev/null 2>&1; then ready=1; break; fi
+              sleep 0.25
+            done
+            if [[ "$ready" != 1 ]]; then cat "$root/$label/preview.log"; exit 2; fi
+            env BASE="http://127.0.0.1:$port" OUT="$root/$label" WARNING_ONLY=1 npm run visual:audit || status=$?
+            echo "$status" > "$root/$label/status"
+          )
+          run_case "$root/old/web" baseline 4189
+          run_case "$GITHUB_WORKSPACE/web" candidate 4190
+          test "$(cat "$root/baseline/status")" = 1
+          test "$(cat "$root/candidate/status")" = 0
+          node --input-type=module - "$root" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const root = process.argv[2];
+          const names = ['en', 'zh-TW', 'ja'].flatMap(locale =>
+            ['390x844', '1440x900'].map(width => [locale, 'light', 'comfortable', width, 'live-gate', 'warn'].join('-'))).sort();
+          for (const label of ['baseline', 'candidate']) {
+            const report = JSON.parse(readFileSync([root, label, 'report.json'].join('/'), 'utf8'));
+            assert.deepEqual(report.shots.map(s => s.name).sort(), names);
+            for (const shot of report.shots) {
+              assert.ok(Object.values(shot.errors).every(errors => errors.length === 0), 'Unexpected browser error: ' + shot.name);
+              if (label === 'candidate') {
+                assert.equal(shot.failures.length, 0);
+              } else {
+                assert.deepEqual(shot.failures.map(f => f.message), [
+                  'Tab did not wrap to Go back',
+                  'background composer accepted focus during warning',
+                  'live gate check failed',
+                ]);
+                assert.match(shot.failures[2].data.error, /TimeoutError:.*Timeout 1500ms exceeded/s);
+              }
+            }
+            assert.equal(report.failures.length, label === 'candidate' ? 0 : 18);
+            console.log('warning-smoke: ' + label + ' six expected scenario outcomes verified');
+          }
+          JS
