@@ -39,13 +39,24 @@ jobs:
           set -euo pipefail
           base=ee5c12eb092bd463475f4cccb2208acc12484835
           candidate=d1ce8a83e0e9bc1f5a4df2a15a1ff6984c29e047
-          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git rev-parse HEAD~2)" = "$candidate"
           test "$(git rev-parse "$candidate^")" = "$base"
           test "$(git diff --name-only "$candidate" HEAD)" = '.github/workflows/warning-browser-smoke-trial.yml'
           git diff --exit-code "$base" "$candidate" -- web/package-lock.json web/package.json
           root="$RUNNER_TEMP/warning-smoke"
           mkdir -p "$root/old"
           git archive "$base" | tar -x -C "$root/old"
+          python - <<'PY'
+          from pathlib import Path
+          paths = [Path('web/scripts/visual-audit.mjs')]
+          old = "        await livePage.waitForFunction(()=>document.activeElement?.matches('.ui-composer textarea'));"
+          new = "        await livePage.locator('.ui-composer textarea:focus').waitFor({state:'attached',timeout:1500});"
+          for path in paths:
+              text = path.read_text()
+              if text.count(old) != 1:
+                  raise SystemExit('Expected exactly one warning focus assertion')
+              path.write_text(text.replace(old, new, 1))
+          PY
           cp web/scripts/visual-audit.mjs "$root/old/web/scripts/visual-audit.mjs"
           ln -s "$GITHUB_WORKSPACE/web/node_modules" "$root/old/web/node_modules"
           run_case() (
