@@ -793,7 +793,7 @@ async function liveGateChecks(){
         check(await focused(back),'background composer accepted focus during warning');
         await livePage.keyboard.press('Escape');
         await target.waitFor({state:'hidden',timeout:1500});
-        await livePage.waitForFunction(()=>document.activeElement?.matches('.ui-composer textarea'));
+        await livePage.locator('.ui-composer textarea:focus').waitFor({state:'attached',timeout:1500});
         check(await composer.inputValue()==='Exercise live gate warn.','Escape did not restore the original draft');
         check(confirmations().length===0&&chatRequests.length===1,'Escape issued an unexpected request',chatRequests);
         await livePage.locator('.ui-send-button').click();
