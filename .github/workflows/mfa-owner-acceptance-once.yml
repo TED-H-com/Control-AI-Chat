@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           source=096ae2cee6b1920b2c6392ae5a567f132f4b2b6b
-          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse HEAD~2)" = "$source"
           work="$RUNNER_TEMP/mfa-fixture"
           mkdir -m 700 "$work"
           git show "$source:web/package.json" > "$work/package.json"

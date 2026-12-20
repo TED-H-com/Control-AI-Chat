@@ -56,10 +56,15 @@ try {
     ['--insecure', '--password-stdin', origin, email],
     { cwd: directory, input: password + '\n', encoding: 'utf8', timeout: 90_000 });
   const diagnostic = (verifier.stdout ?? '') + (verifier.stderr ?? '');
-  check(verifier.status === 1 && diagnostic.includes('administrator MFA required; authenticated checks remain unverified'));
-  check(diagnostic.includes('application and Caddy have zero restarts') &&
+  phase = 'verifier requires a nonpassing status';
+  check(verifier.status === 1);
+  phase = 'verifier classifies the enrolled account challenge';
+  check(diagnostic.includes('administrator MFA required; authenticated checks remain unverified'));
+  phase = 'verifier retains pre-auth proof and does not pass authenticated checks';
+  check(diagnostic.includes('smoke: all checks passed') &&
+    diagnostic.includes('application and Caddy have zero restarts') &&
     !diagnostic.includes('administrator login succeeds') &&
-    !diagnostic.includes('all checks passed'));
+    !diagnostic.includes('verify-install: all checks passed'));
 
   phase = 'new browser password step has no session';
   const existing = await browser.newContext(options);
