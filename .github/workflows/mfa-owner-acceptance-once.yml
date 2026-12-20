@@ -1,0 +1,69 @@
+name: Disposable enrolled owner acceptance
+
+on:
+  push:
+    branches: [dot/mfa-owner-acceptance-x64]
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Provision the lockfile Chromium in an isolated directory
+        run: |
+          set -euo pipefail
+          source=096ae2cee6b1920b2c6392ae5a567f132f4b2b6b
+          test "$(git rev-parse HEAD^)" = "$source"
+          work="$RUNNER_TEMP/mfa-fixture"
+          mkdir -m 700 "$work"
+          git show "$source:web/package.json" > "$work/package.json"
+          git show "$source:web/package-lock.json" > "$work/package-lock.json"
+          cp .github/rehearsals/mfa-owner-browser.mjs "$work/browser.mjs"
+          cd "$work"
+          npm ci
+          export PLAYWRIGHT_BROWSERS_PATH="$work/chromium"
+          ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
+          mapfile -t shells < <(find "$PLAYWRIGHT_BROWSERS_PATH" -type f \( -name headless_shell -o -name chrome-headless-shell \))
+          test "${#shells[@]}" -eq 1
+          test -x "${shells[0]}"
+          "${shells[0]}" --version
+          printf 'CHROMIUM_PATH=%s\nMFA_TRIAL_SOURCE=%s\nMFA_TRIAL_BROWSER=%s\n' \
+            "${shells[0]}" "$source" "$work/browser.mjs" >> "$GITHUB_ENV"
+      - name: Real isolated install, restore, and enrolled owner browser handoff
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/mfa-fixture"
+          git show "$MFA_TRIAL_SOURCE:scripts/clean-install-e2e.sh" > "$work/original.sh"
+          python - "$work" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          text = (root/'original.sh').read_text()
+          replacements = [
+              ('repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)',
+               'repo_dir=$GITHUB_WORKSPACE'),
+              ('git -C "$repo_dir" archive --format=tar HEAD',
+               'git -C "$repo_dir" archive --format=tar "$MFA_TRIAL_SOURCE"'),
+              ('final_revision=$(git -C "$repo_dir" rev-parse HEAD)',
+               '''printf '%s\\n' "$admin_password" | node "$MFA_TRIAL_BROWSER" "$deployment_dir"
+          final_revision=$(git -C "$repo_dir" rev-parse "$MFA_TRIAL_SOURCE")'''),
+          ]
+          for old, new in replacements:
+              if text.count(old) != 1:
+                  raise SystemExit('Exact clean-install wrapper contract changed')
+              text = text.replace(old, new, 1)
+          (root/'with-mfa.sh').write_text(text)
+          PY
+          bash -n "$work/with-mfa.sh"
+          bash "$work/with-mfa.sh"
