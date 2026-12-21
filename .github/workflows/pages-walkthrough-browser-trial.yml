@@ -1,0 +1,141 @@
+name: Isolated project page browser trial
+on:
+  push:
+    branches: [dot/pages-walkthrough-browser-trial]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          base=ee5c12eb092bd463475f4cccb2208acc12484835
+          candidate=19fa2eb6197ac5ee4022029ce138cd9787e20ea9
+          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git diff --name-only "$candidate" HEAD)" = '.github/workflows/pages-walkthrough-browser-trial.yml'
+          test "$(git diff --name-only "$base" "$candidate")" = $'site/index.html\nsite/page.json'
+          dir="$RUNNER_TEMP/pages-browser"
+          mkdir -p "$dir/base" "$dir/candidate"
+          git archive "$base" site | tar -x -C "$dir/base"
+          git archive "$candidate" site | tar -x -C "$dir/candidate"
+          cd web
+          npm ci
+          export PLAYWRIGHT_BROWSERS_PATH="$dir/chromium"
+          ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
+          mapfile -t shells < <(find "$PLAYWRIGHT_BROWSERS_PATH" -type f \( -name headless_shell -o -name chrome-headless-shell \))
+          test "${#shells[@]}" -eq 1
+          export CHROMIUM_PATH="${shells[0]}"
+          "$CHROMIUM_PATH" --version
+          export NODE_PATH="$GITHUB_WORKSPACE/web/node_modules"
+          cat > "$dir/test.cjs" <<'JS'
+          const { chromium }=require('playwright-core');
+          const assert=require('node:assert/strict');
+          (async()=>{
+           async function tabTo(page, locator){
+            for(let i=0;i<32;i++){
+             if(await locator.evaluate(el=>el===document.activeElement))return;
+             await page.keyboard.press('Tab');
+            }
+            assert(await locator.evaluate(el=>el===document.activeElement),'element not reached via Tab');
+           }
+           async function checkDocs(page, lang){
+            const docs=page.locator('a[href^="https://github.com/TED-H-com/Control-AI-Chat/blob/main/README"]:visible');
+            const trust=page.locator('footer a[href*="/blob/main/"]:visible').filter({hasText:/^(Privacy|Security|隱私|安全)$/});
+            const names=l=>l.evaluateAll(as=>as.map(a=>new URL(a.href).pathname.split('/').pop()));
+            const ext=lang==='zh'?'.zh-TW.md':'.md';
+            assert.deepEqual(await names(docs),Array(2).fill('README'+ext));
+            assert.deepEqual(await names(trust),['PRIVACY'+ext,'SECURITY'+ext]);
+           }
+           const baseline=process.env.TRIAL_BASELINE==='1';
+           const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined,args:['--no-sandbox']});
+           try {
+           for(const width of [390,1366])for(const lang of ['en','zh']){
+            const page=await browser.newPage({viewport:{width,height:810},locale:'en-US',reducedMotion:'reduce'});
+            const external=[],errors=[];
+            page.on('pageerror',e=>errors.push(e.message));
+            await page.route('**/*',r=>{
+             if(!r.request().url().startsWith('http://127.0.0.1:8766/')){ external.push(new URL(r.request().url()).hostname); return r.abort(); }
+             return r.continue();
+            });
+            const root='http://127.0.0.1:8766/';
+            await page.goto(root+'?lang='+(lang==='zh'?'zh-TW':'en'),{waitUntil:'networkidle'});
+            const l=lang==='zh'?'示範流程':'Sample walkthrough';
+            assert.equal(await page.locator('html').getAttribute('lang'),lang==='zh'?'zh-Hant':'en');
+            const link=page.getByRole('link',{name:l,exact:true});
+            const nav=page.locator('.menu-button[aria-controls="site-navigation"]');
+            const mobile=await nav.isVisible();
+            assert.equal(mobile,width===390);
+            if(baseline){
+             assert.equal(await page.locator('#how').count(),0);
+             assert.equal(await page.locator('a[href="#how"]').count(),0);
+             const trust=page.locator('footer a[href*="/blob/main/"]:visible').filter({hasText:/^(Privacy|Security|隱私|安全)$/});
+             assert.deepEqual(await trust.evaluateAll(as=>as.map(a=>new URL(a.href).pathname.split('/').pop())),['PRIVACY.md','SECURITY.md']);
+             assert.equal(external.length,0);assert.deepEqual(errors,[]);
+             console.log('pages-browser: baseline',lang,width,'walkthrough absent, English trust targets');
+             await page.close();continue;
+            }
+            if(mobile){
+             assert(!await link.isVisible());
+             await tabTo(page,nav); await page.keyboard.press('Enter');
+             assert.equal(await nav.getAttribute('aria-expanded'),'true');
+             await tabTo(page,link); await page.keyboard.press('Escape');
+             assert.equal(await nav.getAttribute('aria-expanded'),'false');
+             assert(await nav.evaluate(el=>el===document.activeElement));
+             await page.keyboard.press('Enter');
+            }
+            assert(await link.isVisible());
+            await tabTo(page,link); await page.keyboard.press('Enter');
+            if(mobile)assert.equal(await nav.getAttribute('aria-expanded'),'false');
+            await page.waitForURL(u=>u.hash==='#how');
+            const how=page.locator('#how'), title=how.getByRole('heading',{level:2});
+            assert.equal(await title.innerText(),lang==='zh'?'從聊天判定到稽核紀錄':'From a chat decision to its audit record');
+            assert.equal(await how.locator('article').count(),3);
+            assert((await how.innerText()).includes(lang==='zh'?'並非線上試用':'not a live trial'));
+            assert((await how.innerText()).includes(lang==='zh'?'不能匯出':'cannot export'));
+            assert.equal(await how.locator('a,button,form,img').count(),0);
+            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
+            for(const id of ['features','start','status'])assert.equal(await page.locator('#'+id).count(),1);
+            await checkDocs(page,lang);
+            const tb=await title.boundingBox(), hb=await page.locator('.site-header').boundingBox();
+            assert(tb && hb && tb.y >= hb.y+hb.height-1 && tb.y+tb.height<810, 'walkthrough heading must clear sticky header');
+            const other=lang==='zh'?'en':'zh';const langButton=page.locator('[data-language='+other+']:visible').first();
+            if(!await langButton.isVisible()){
+             await page.locator('[aria-controls="site-navigation"]').click();
+            }
+            await langButton.click();
+            assert.equal(await page.locator('html').getAttribute('lang'),other==='zh'?'zh-Hant':'en');
+            assert.equal((new URL(page.url())).hash,'#how');
+            await checkDocs(page,other);
+            assert.equal(external.length,0,JSON.stringify(external));assert.deepEqual(errors,[]);
+            console.log('pages-browser: candidate',lang,width,'keyboard anchor, visible layout, language switch, no external requests');
+            await page.close();
+           }
+           }finally{await browser.close()}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+          run_case() (
+            python3 -m http.server 8766 --bind 127.0.0.1 --directory "$dir/$1/site" > "$dir/$1.log" 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+            ready=0
+            for i in {1..40}; do
+              if curl -fsS --max-time 1 http://127.0.0.1:8766/ >/dev/null 2>&1; then ready=1; break; fi
+              kill -0 "$pid" && sleep 0.25
+            done
+            test "$ready" = 1
+            TRIAL_BASELINE="$2" node "$dir/test.cjs"
+          )
+          run_case base 1
+          run_case candidate 0
+          echo "pages-browser: PASS exact candidate $candidate"
