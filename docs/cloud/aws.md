@@ -12,6 +12,17 @@ work on x86_64 and ARM64 (Graviton); the AMI architecture must match the instanc
 example is `t3.medium` for x86_64; choose an equivalent class where needed, then qualify final
 production sizing with representative load tests.
 
+`t3.medium` is burstable. A short run can pass while the instance still has CPU credits.
+For a sustained run, record the actual Standard or Unlimited mode and the CloudWatch
+`CPUUtilization` and `CPUCreditBalance` trends. Standard mode can return to baseline when
+credits run out. In Unlimited mode, record `CPUSurplusCreditBalance` and
+`CPUSurplusCreditsCharged` as well; above-baseline use can incur additional charges. If
+credit limits affect the agreed latency or projected surplus charges are material, compare
+a non-burstable instance on the same workload before approving a size. See AWS's
+[CPU credit behavior](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-credits-baseline-concepts.html)
+and [CloudWatch CPU credit metrics](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/viewing_metrics_with_cloudwatch.html#cpu-credit-metrics).
+Record the decision in the [pilot sizing worksheet](../PILOT-SIZING.md).
+
 ```bash
 aws ec2 run-instances --image-id <ubuntu-24.04-ami-id> --instance-type <instance-type> --key-name <key-name> --security-group-ids <security-group-id> --subnet-id <subnet-id> --block-device-mappings <block-device-mapping-json>
 ```

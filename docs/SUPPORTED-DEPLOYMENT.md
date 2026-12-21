@@ -188,7 +188,8 @@ An installation is accepted only when evidence for every applicable gate is reco
    non-production restore exercise above is recorded.
 10. **Sizing:** representative load-test inputs, results, bottlenecks, and the approved CPU, RAM,
     disk, retention, and concurrency envelope are recorded. Passing on 2 vCPU/4 GB establishes
-    installability, not production capacity for every customer workload.
+    installability, not production capacity for every customer workload. The optional
+    [pilot sizing worksheet](PILOT-SIZING.md) provides a record template for this gate.
 
 The hand-off MUST include the release/commit identity, login URL, owner email (but no
 password), ingress choice, deployment directory, Compose project identity, Docker root, volume
