@@ -104,6 +104,56 @@
       ]
     }
   },
+  "flow": {
+    "nav": {
+      "en": "Sample walkthrough",
+      "zh": "示範流程"
+    },
+    "kicker": {
+      "en": "Verified in a local test",
+      "zh": "已在本機測試"
+    },
+    "title": {
+      "en": "From a chat decision to its audit record",
+      "zh": "從聊天判定到稽核紀錄"
+    },
+    "intro": {
+      "en": "This walkthrough uses synthetic data and a simulated model. It is not a live trial and does not measure provider billing.",
+      "zh": "此流程使用合成資料與模擬模型，並非線上試用，也不代表實際供應商帳單。"
+    },
+    "steps": [
+      {
+        "title": {
+          "en": "An allowed message reaches the model",
+          "zh": "允許的訊息送達模型"
+        },
+        "body": {
+          "en": "A signed-in member sends a sample meeting request. The simulated model replies, and the workspace records the reported usage.",
+          "zh": "已登入的成員送出一則會議範例訊息。模擬模型回覆，工作空間記錄回報的用量。"
+        }
+      },
+      {
+        "title": {
+          "en": "A second message is stopped",
+          "zh": "第二則訊息被攔下"
+        },
+        "body": {
+          "en": "A workspace rule blocks the next sample message before it reaches the model. The member sees that the message was not sent.",
+          "zh": "工作空間規則在下一則範例訊息送往模型前將它攔下，成員會看到訊息未傳送的提示。"
+        }
+      },
+      {
+        "title": {
+          "en": "A reviewer follows the audit trail",
+          "zh": "法遵審核者追查稽核紀錄"
+        },
+        "body": {
+          "en": "A compliance reviewer can export the matching records. An ordinary workspace admin can view them but cannot export them.",
+          "zh": "法遵審核者可以匯出對應紀錄；一般工作空間管理員可以查看，但不能匯出。"
+        }
+      }
+    ]
+  },
   "capabilities": {
     "kicker": {
       "en": "What it does",
