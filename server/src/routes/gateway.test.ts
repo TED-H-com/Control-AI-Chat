@@ -40,13 +40,21 @@ test('program keys are shown once, checked against live permissions and revocabl
   assert.equal((await send(token,'unlisted')).status,403);
   const result=await send(token);
   assert.equal(result.status,200);
+  const sse=await app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+    body:JSON.stringify({model:'m',messages:[{role:'user',content:'hello'}],stream:true})});
+  assert.match(sse.headers.get('Content-Type')??'',/^text\/event-stream/);
+  const chunks=(await sse.text()).trim().split('\n\n');
+  assert.equal(chunks.pop(),'data: [DONE]');
+  assert.ok(chunks.some(line=>line.includes('"content":"hello"')));
+  assert.ok(chunks.at(-1)?.includes('"total_tokens":3'));
+  assert.ok(chunks.every(line=>!line.includes('run.created')&&!line.includes(token)));
   assert.deepEqual((await result.json() as any).choices[0].message,{role:'assistant',content:'hello'});
   active=false;
   assert.equal((await send(token)).status,401);
   active=true;
   assert.equal((await app.request(path+'/'+id,{method:'DELETE'})).status,204);
   assert.equal((await send(token)).status,401);
-  assert.equal(calls,1);
+  assert.equal(calls,2);
 });
 
 import { principal,services } from '../integration-services.js';

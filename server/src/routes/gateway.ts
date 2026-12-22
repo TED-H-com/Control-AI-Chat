@@ -113,34 +113,80 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     const body=await c.req.json().catch(()=>null);
     if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length!==1
       ||body.messages[0]?.role!=='user'||typeof body.messages[0].content!=='string'
-      ||(body.stream!==undefined&&body.stream!==false)||Object.keys(body).some(k=>!['model','messages','stream'].includes(k))){
-      return c.json(error('Expected model and one user text message, non-streaming'),400);
+      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream'].includes(k))){
+      return c.json(error('Expected model and one user text message'),400);
     }
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
     const tenant:TenantContext={pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
-    const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(120000)]),
+    const disconnect=new AbortController();
+    const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
       body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages[0].content,clientRequestId:requestId})
     },{tenant});
-    if(pool?.exhausted)return c.json(error('Gateway quota exhausted'),429);
-    if(!response.ok){
+    if(!response.ok||!response.body){
       await response.body?.cancel();
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
     }
-    // Only a terminal completion releases text. Ignore raw deltas, traces and upstream errors.
-    const frames=(await response.text()).split('\n\n');
-    if(pool?.exhausted)return c.json(error('Gateway quota exhausted'),429);
-    for(const frame of frames){
-      if(frame.includes('\nevent: run.completed\n')){
-        const data=JSON.parse(frame.split('\ndata: ')[1]!) as Extract<StreamEvent,{event:'run.completed'}>['data'];
-        return c.json({id:'chatcmpl-'+data.runId,object:'chat.completion',created:Math.floor(Date.now()/1000),model:body.model,
-          choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:data.message.content}}],
-          usage:{prompt_tokens:data.usage.inputTokens,completion_tokens:data.usage.outputTokens,total_tokens:data.usage.totalTokens}});
+    const reader=response.body.getReader();
+    const decoder=new TextDecoder();
+    const meta={id:'chatcmpl-'+requestId,created:Math.floor(Date.now()/1000),model:body.model};
+    type Completed=Extract<StreamEvent,{event:'run.completed'}>['data'];
+    let completion:Completed|undefined,denied=false;
+    async function consume(emit?:(data:unknown)=>void){
+      // The internal chat route emits one complete SSE frame per enqueue.
+      for(;;){
+        const item=await reader.read();
+        if(item.done)break;
+        const frame=decoder.decode(item.value);
+        const event=frame.match(/\nevent: ([^\n]+)\n/)?.[1];
+        if(event==='gate.notice')denied=true;
+        if(event==='run.failed'&&frame.includes('"GATE_BLOCKED"'))denied=true;
+        if(event==='run.completed')completion=JSON.parse(frame.split('\ndata: ')[1]!) as Completed;
+        if(event==='assistant.delta'&&emit){
+          const {text}=JSON.parse(frame.split('\ndata: ')[1]!);
+          emit({content:text});
+        }
       }
+      return completion;
     }
-    return frames.some(f=>f.includes('\nevent: gate.notice\n'))?c.json(error('Policy intervention required'),403):c.json(error('Chat failed'),502);
+    function usage({usage:u}:Completed){
+      return {prompt_tokens:u.inputTokens,completion_tokens:u.outputTokens,total_tokens:u.totalTokens};
+    }
+    function failure(){
+      return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
+    }
+    if(body.stream){
+      const encoder=new TextEncoder();
+      let cancelled=false;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller){
+          const send=(value:unknown)=>{
+            if(!cancelled)controller.enqueue(encoder.encode('data: '+(value==='[DONE]'?value:JSON.stringify(value))+'\n\n'));
+          };
+          const chunk=(delta:unknown,done?:Completed)=>send({...meta,object:'chat.completion.chunk',
+            choices:[{index:0,delta,finish_reason:done?'stop':null}],...(done?{usage:usage(done)}:{})});
+          try{
+            chunk({role:'assistant'});
+            const result=await consume(delta=>chunk(delta));
+            if(result)chunk({},result);
+            else send(failure());
+          }catch{send(error('Chat failed'))}
+          finally{
+            if(!cancelled){send('[DONE]');controller.close()}
+            reader.releaseLock();
+          }
+        },
+        cancel(){cancelled=true;disconnect.abort()}
+      }),{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no'}});
+    }
+    try{
+      const result=await consume();
+      if(!result)return c.json(failure(),pool?.exhausted?429:denied?403:502);
+      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:'stop',
+        message:{role:'assistant',content:result.message.content}}],usage:usage(result)});
+    }finally{reader.releaseLock()}
   });
   app.route(base,api);
 }
