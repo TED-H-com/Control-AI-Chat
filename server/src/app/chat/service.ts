@@ -330,7 +330,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const estimatedInput=this.#estimateInput(routingTaskText),estimatedOutput=ROUTING_OUTPUT_TOKEN_ESTIMATE;
     let routeSelection:SingleRouteSelection|null=null,multiPlan:FastMultiModelPlan|null=null,model:ModelRow|undefined;
     const routeUnavailableReason=routingMode==='multi_model'?'chat_multi_model_unavailable':requestedModel?'chat_model_not_allowed':preferredProvider?'chat_provider_not_allowed':'chat_no_models_available';
-    const candidates=loadRoutingCandidates(this.#database,{tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:estimatedInput,outputTokens:estimatedOutput,now});
+    const candidates=loadRoutingCandidates(this.#database,{pool:tenant.pool,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:estimatedInput,outputTokens:estimatedOutput,now});
     if(routingMode==='multi_model'){
       multiPlan=selectFastMultiModelPlan(candidates);
       const representative=[...multiPlan.executions].sort((left,right)=>right.candidate.estimatedProviderCostMicrousd-left.candidate.estimatedProviderCostMicrousd)[0]?.candidate;
@@ -394,7 +394,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const providerText=state.providerMessages.flatMap(message=>message.content).filter(part=>part.type==='text').map(part=>part.text).join('\n');
     const now=this.#now();
     if(state.routeSelection){
-      const candidates=loadRoutingCandidates(this.#database,{tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:this.#estimateInput(providerText),outputTokens:state.routingEstimatedOutputTokens,now});
+      const candidates=loadRoutingCandidates(this.#database,{pool:tenant.pool,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:this.#estimateInput(providerText),outputTokens:state.routingEstimatedOutputTokens,now});
       const routingIntent={mode:state.routingMode as 'auto'|'single',effort:state.routingEffort,
         ...(state.routingPreferredProvider?{preferredProvider:state.routingPreferredProvider}:{}),
         ...(state.routingPreferredModelId?{preferredTenantModelId:state.routingPreferredModelId}:{}),
@@ -484,7 +484,9 @@ export class GovernedChatApplication implements ChatPipelineServices {
     // Rebuild the final user part from the verdict. This is also used for retries/fallbacks by callers.
     const messages=state.providerMessages;
     if(!messages)throw new Error('Complete provider context was not authorized');
-    const entry=this.#catalogEntry(state.model); const resolved=this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
+    const entry=this.#catalogEntry(state.model); const resolved=tenant.pool
+      ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key),credentialSource:'byok' as const}
+      :this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
     // This is the actual registry resolution, not the route's earlier prediction. Persist it against
     // the exact reservation before entering provider code so restart billing can distinguish platform
     // markup from BYOK zero-charge without guessing from mutable provider configuration.

@@ -1,3 +1,4 @@
+import { createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
 import { createHash,randomBytes,randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -8,26 +9,27 @@ import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
 import { createChatRoutes,type ChatPipelineServices } from './chat.js';
 import type { RouteEnv } from './types.js';
 
-interface Grant {id:string;tenantId:string;userId:string;models:string[]}
+interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[]}
 interface Options {
   db:Database.Database;
   chat:ChatPipelineServices;
   forTenant:(scope:{tenantId:TenantId})=>TenantContext['db'];
   principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
-  config:{grants:Grant[]};
+  config:{grants:Grant[];upstreams?:Upstream[]};
 }
 type KeyRow={id:string;tenant_id:string;user_id:string;grant_id:string};
 const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
 const error=(message:string)=>({error:{message,type:'gateway_error'}});
 
 export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,config}:Options){
-  const grants=new Map<string,Grant>();
+  const createAssignment=createPool(db,config.upstreams??[]);
+  const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
   if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
   for(const grant of config.grants){
     if(typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
       ||!grant.tenantId||!grant.userId||!Array.isArray(grant.models)||!grant.models.length
       ||grant.models.some(m=>typeof m!=='string'||!m.trim()))throw new Error('Invalid gateway grant');
-    grants.set(grant.id,grant);
+    grants.set(grant.id,{...grant,assignment:createAssignment(grant)});
   }
   const owns=(g:Grant,p:RequestPrincipal)=>g.tenantId===p.tenantId&&g.userId===p.userId;
   const path='/api/v1/gateway/keys';
@@ -98,17 +100,20 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     }
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
     const requestId=randomUUID();
-    const tenant:TenantContext={principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const pool=grant.assignment?.(body.model,p.sessionId);
+    const tenant:TenantContext={pool,principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
       body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages[0].content,clientRequestId:requestId})
     },{tenant});
+    if(pool?.exhausted)return c.json(error('Gateway quota exhausted'),429);
     if(!response.ok){
       await response.body?.cancel();
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
     }
     // Only a terminal completion releases text. Ignore raw deltas, traces and upstream errors.
     const frames=(await response.text()).split('\n\n');
+    if(pool?.exhausted)return c.json(error('Gateway quota exhausted'),429);
     for(const frame of frames){
       if(frame.includes('\nevent: run.completed\n')){
         const data=JSON.parse(frame.split('\ndata: ')[1]!) as Extract<StreamEvent,{event:'run.completed'}>['data'];

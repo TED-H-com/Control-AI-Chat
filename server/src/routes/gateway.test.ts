@@ -1,3 +1,4 @@
+import { setTenantProviderCredential } from '../lib/providers/tenant-registry.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -12,7 +13,7 @@ import { mountGateway } from './gateway.js';
 test('program keys are shown once, checked against live permissions and revocable',async()=>{
   const tenantId=randomUUID() as TenantId,userId=randomUUID();
   provisionTenant(db,{tenantId,ownerUserId:userId,slug:'gateway-'+userId.slice(0,8),tenantName:'Gateway',
-    ownerEmail:'owner@gateway.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
+    ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
   const owner:RequestPrincipal={tenantId,userId,membershipId:userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['chat:use'])};
   let active=true,calls=0;
   const app=new Hono<RouteEnv>();
@@ -46,4 +47,39 @@ test('program keys are shown once, checked against live permissions and revocabl
   assert.equal((await app.request(path+'/'+id,{method:'DELETE'})).status,204);
   assert.equal((await send(token)).status,401);
   assert.equal(calls,1);
+});
+
+import { principal,services } from '../integration-services.js';
+
+test('real governed run uses the granted provider pool and atomically exhausts priority slots',async t=>{
+  const tenantId=randomUUID() as TenantId,userId=randomUUID();
+  provisionTenant(db,{tenantId,ownerUserId:userId,slug:'pool-'+userId.slice(0,8),tenantName:'Gateway',
+    ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
+  setTenantProviderCredential(db,{tenantId,provider:"openai",secret:"unused-fixture-key",key:new Uint8Array(32)});
+  const model=db.prepare("SELECT id FROM model_catalog WHERE tenant_id=? AND provider_key='openai' AND enabled=1 LIMIT 1").pluck().get(tenantId) as string;
+  assert.ok(model);
+  const app=new Hono<RouteEnv>();
+  const owner=principal(userId,tenantId,randomUUID())!;
+  app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
+  const seen:string[]=[];
+  t.mock.method(globalThis,'fetch',async(_input:unknown,init:RequestInit)=>{
+    seen.push(new Headers(init.headers).get('authorization')!);
+    return new Response('data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}\n\ndata: {"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":8,"output_tokens":6}}}\n\n',
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  const upstreams=['SECOND','FIRST','OTHER'].map((id,i)=>({id,provider:'openai' as const,tenantId,quota:1,priority:[2,1,0][i]!}));
+  for(const {id} of upstreams)process.env['AI_GATEWAY_KEY_'+id]='test-fixture-'+id;
+  mountGateway(app,{db,principal,chat:services.chat,forTenant,config:{upstreams,
+    grants:[{id:'pool',tenantId,userId,models:[model],upstreams:['SECOND','FIRST'],strategy:'priority'}]}});
+  const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"pool"}'});
+  const {token}=await issued.json() as {token:string};
+  const send=()=>app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+    body:JSON.stringify({model,messages:[{role:'user',content:'Hello world'}]})});
+  const first=await send();
+  assert.equal(first.status,200,await first.text());
+  const rest=await Promise.all([send(),send()]);
+  assert.deepEqual(rest.map(r=>r.status).sort(),[200,429]);
+  assert.deepEqual(seen,['Bearer test-fixture-FIRST','Bearer test-fixture-SECOND']);
+  assert.ok(!(await (await app.request('/api/v1/gateway/keys')).text()).includes('FIRST'));
+  for(const {id} of upstreams)delete process.env['AI_GATEWAY_KEY_'+id];
 });

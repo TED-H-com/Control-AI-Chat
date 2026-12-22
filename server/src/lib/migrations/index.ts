@@ -1,3 +1,4 @@
+import { migration003 } from './003_gateway_usage.js';
 import { migration002 } from './002_gateway_keys.js';
 import type Database from 'better-sqlite3';
 import { migration001 } from './001_baseline.js';
@@ -28,7 +29,7 @@ export interface Migration {
   readonly requiresTableRebuild?: boolean;
 }
 
-export const migrations: readonly Migration[] = [migration001,migration002];
+export const migrations: readonly Migration[] = [migration001,migration002,migration003];
 const ledgerSql = `CREATE TABLE IF NOT EXISTS schema_version (
   version INTEGER PRIMARY KEY CHECK (version > 0),
   name TEXT NOT NULL UNIQUE,
