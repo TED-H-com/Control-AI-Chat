@@ -320,3 +320,56 @@ test('chat route reports an audit gap when a long response was already streamed'
   } finally { console.error=original; }
   assert.ok(errors.some(line=>/AUDIT GAP/.test(line)&&/deliveredCodePoints=50/.test(line)),`the audit gap must be reported with the delivered size, saw ${JSON.stringify(errors)}`);
 });
+
+test('all chat submission routes enforce the JSON object and string-enum contract',async()=>{
+  let calls=0;
+  const createRun:ChatPipelineServices['createRun']=async()=>{calls++;throw new Error('unexpected createRun');};
+  const app=new Hono<{Variables:AppVariables}>();
+  permissions.add('chat:use');tenantMiddleware(app);app.route('/',createChatRoutes({createRun} as ChatPipelineServices));
+  for(const path of ['/chat/runs','/chat/runs/regenerate','/chat/runs/edit-resend']){
+    const send=(body:string)=>app.request(path,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'shape'},body});
+    for(const input of [null,[],1,'example']){
+      const res=await send(JSON.stringify(input));
+      assert.equal(res.status,400,path);
+      const body=await res.json() as {error:{code:string;message:string}};
+      assert.equal(body.error.code,'INVALID_REQUEST');
+      assert.equal(body.error.message,'Request body must be a JSON object');
+    }
+    const malformed=await send('{');
+    assert.equal(malformed.status,400,path);
+    assert.equal(((await malformed.json()) as {error:{message:string}}).error.message,'Request body is not valid JSON');
+    for(const option of [{mode:5},{mode:null},{mode:['auto']},{provider:false},{provider:null},{provider:['anthropic']},{modelId:3},{modelId:'  '}]){
+      const res=await send(JSON.stringify({content:'會議記錄',...option}));
+      assert.equal(res.status,422,path);
+      assert.equal(((await res.json()) as {error:{code:string}}).error.code,'VALIDATION_FAILED');
+    }
+  }
+  assert.equal(calls,0);
+});
+
+test('valid multilingual chat text and canonical request identity are preserved',async()=>{
+  const run:ChatRun={id:'r',conversationId:'c',userMessageId:'u',assistantMessageId:'a',status:'queued',streamUrl:'/r',createdAt:'2026-01-01T00:00:00Z'};
+  const assistant:Message={id:'a',conversationId:'c',parentMessageId:null,role:'assistant',content:'',modelId:'m',provider:'openai',createdAt:run.createdAt,inputTokens:null,outputTokens:null,costUsd:null,gate:null,attachments:[],version:1};
+  const received:Parameters<ChatPipelineServices['createRun']>[3][]=[];
+  const content='  會議🌱，Cafe\u0301。\n';
+  const createRun:ChatPipelineServices['createRun']=async(_tenant,input,mode,identity)=>{
+    assert.equal(mode,'create');
+    assert.deepEqual(input,{content,mode:'single',provider:'anthropic'});
+    received.push(identity);
+    return {run,assistant,providerRequest:{},outboundText:content,replay:true};
+  };
+  const replay:ChatPipelineServices['replay']=async function*(){};
+  const service={createRun,replay} as unknown as ChatPipelineServices;
+  const app=new Hono<{Variables:AppVariables}>();
+  permissions.add('chat:use');tenantMiddleware(app);app.route('/',createChatRoutes(service));
+  for(const request of [{content,mode:'single',provider:'anthropic'},{provider:'anthropic',mode:'single',content}]){
+    const response=await app.request('/chat/runs',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'same'},body:JSON.stringify(request)});
+    assert.equal(response.status,200);
+    assert.match(response.headers.get('Content-Type')??'',/^text\/event-stream/);
+    await response.text();
+  }
+  const {createHash}=await import('node:crypto');
+  const requestHash=createHash('sha256').update(JSON.stringify({content,mode:'single',provider:'anthropic'})).digest('hex');
+  const expected={key:'same',requestHash,method:'POST',path:'/chat/runs'};
+  assert.deepEqual(received,[expected,expected]);
+});

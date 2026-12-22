@@ -39,6 +39,7 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
       if(!tenant.principal.permissions.has('chat:use')) return apiError(c,403,'FORBIDDEN','Insufficient permission');
       const idempotencyKey=c.req.header('Idempotency-Key');if(!idempotencyKey) return apiError(c,400,'INVALID_REQUEST','Idempotency-Key is required');
       let input:ChatInput|RegenerateInput|EditResendInput; try { input=await c.req.json<ChatInput|RegenerateInput|EditResendInput>(); } catch { return apiError(c,400,'INVALID_REQUEST','Request body is not valid JSON'); }
+      if(input===null||typeof input!=='object'||Array.isArray(input))return apiError(c,400,'INVALID_REQUEST','Request body must be a JSON object');
       const fileIds=(input as {fileIds?:unknown}).fileIds;
       if(Array.isArray(fileIds)&&fileIds.length>10)return apiError(c,422,'VALIDATION_FAILED','fileIds must contain at most 10 attachment ids',{details:{reason:'chat_too_many_attachments'}});
       if(fileIds!==undefined&&(!Array.isArray(fileIds)||fileIds.some(id=>typeof id!=='string')||new Set(fileIds).size!==fileIds.length))
@@ -46,15 +47,15 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
       if(mode!=='regenerate'&&(!('content' in input)||typeof input.content!=='string'||input.content.length>100_000||(!input.content.trim()&&(!Array.isArray(fileIds)||fileIds.length===0))))
         return apiError(c,422,'VALIDATION_FAILED','A message must contain text or at least one attachment',{details:{reason:'chat_message_empty'}});
       const reasoningEffort=(input as {reasoningEffort?:unknown}).reasoningEffort;
-      if(reasoningEffort!==undefined&&!['low','medium','high'].includes(String(reasoningEffort)))return apiError(c,422,'VALIDATION_FAILED','reasoningEffort must be low, medium, or high',{details:{reason:'chat_option_invalid'}});
+      if(reasoningEffort!==undefined&&(typeof reasoningEffort!=='string'||!['low','medium','high'].includes(reasoningEffort)))return apiError(c,422,'VALIDATION_FAILED','reasoningEffort must be low, medium, or high',{details:{reason:'chat_option_invalid'}});
       const tone=(input as {tone?:unknown}).tone;
-      if(tone!==undefined&&!['default','concise','detailed','formal','friendly'].includes(String(tone)))return apiError(c,422,'VALIDATION_FAILED','tone must be default, concise, detailed, formal, or friendly',{details:{reason:'chat_option_invalid'}});
+      if(tone!==undefined&&(typeof tone!=='string'||!['default','concise','detailed','formal','friendly'].includes(tone)))return apiError(c,422,'VALIDATION_FAILED','tone must be default, concise, detailed, formal, or friendly',{details:{reason:'chat_option_invalid'}});
       const role=(input as {role?:unknown}).role;
-      if(role!==undefined&&!['default','coach','creative','critic','debate','support'].includes(String(role)))return apiError(c,422,'VALIDATION_FAILED','role must be default, coach, creative, critic, debate, or support',{details:{reason:'chat_option_invalid'}});
+      if(role!==undefined&&(typeof role!=='string'||!['default','coach','creative','critic','debate','support'].includes(role)))return apiError(c,422,'VALIDATION_FAILED','role must be default, coach, creative, critic, debate, or support',{details:{reason:'chat_option_invalid'}});
       const assistantId=(input as {assistantId?:unknown}).assistantId;
       if(assistantId!==undefined&&assistantId!==null&&(typeof assistantId!=='string'||assistantId.length!==36))return apiError(c,422,'VALIDATION_FAILED','assistantId must be a 36-character id',{details:{reason:'chat_option_invalid'}});
       const chatMode=(input as {mode?:unknown}).mode;
-      if(chatMode!==undefined&&!['auto','single','multi_model'].includes(String(chatMode)))return apiError(c,422,'VALIDATION_FAILED','mode must be auto, single, or multi_model',{details:{reason:'chat_option_invalid'}});
+      if(chatMode!==undefined&&(typeof chatMode!=='string'||!['auto','single','multi_model'].includes(chatMode)))return apiError(c,422,'VALIDATION_FAILED','mode must be auto, single, or multi_model',{details:{reason:'chat_option_invalid'}});
       if('family' in input)return apiError(c,422,'VALIDATION_FAILED','family is not a valid field; use provider',{details:{reason:'chat_option_invalid'}});
       const provider=(input as {provider?:unknown}).provider;
       if(provider!==undefined&&!(PINNABLE_PROVIDERS as readonly unknown[]).includes(provider))return apiError(c,422,'VALIDATION_FAILED','provider must be openai, anthropic, google, or xai',{details:{reason:'chat_option_invalid'}});
