@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 // Run from server after building. Only the SMTP transport is replaced.
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -44,6 +45,15 @@ try{
   const queue=async()=>(await (await api('admin/registrations',null,owner)).json()).items;
   const pending=await queue();
   assert.equal(pending.length,1);
+  const probe=spawnSync(process.execPath,['dist/scripts/community-check.js'],{encoding:'utf8',
+    env:{...process.env,SMTP_HOST:'',SMTP_PORT:'',SMTP_FROM:'',SMTP_USER:'',SMTP_PASS:''}});
+  assert.equal(probe.status,2,probe.stderr);
+  const report=JSON.parse(probe.stdout);
+  assert.equal(report.enabled,true);
+  assert.equal(report.mailConfigured,false);
+  assert.equal(report.reviewers,1);
+  assert.equal(report.pending,1);
+  assert.ok(!probe.stdout.includes(email));
   const path='admin/registrations/'+pending[0].id+'/decision';
   const decide=()=>api(path,{decision:'approve',role:'owner'},owner);
   assert.equal((await decide()).status,503);
