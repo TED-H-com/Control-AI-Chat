@@ -195,3 +195,5 @@
     padding: var(--space-5);
   }
 }
+
+.community-link{display:block;margin-top:18px;text-align:center;color:inherit;font-weight:600;text-underline-offset:3px}
