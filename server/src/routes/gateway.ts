@@ -153,13 +153,15 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     },{tenant});
     if(!response.ok||!response.body){
       await response.body?.cancel();
+      const retry=response.headers.get('Retry-After');
+      if(response.status===429&&retry)c.header('Retry-After',retry);
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
     }
     const reader=response.body.getReader();
     const decoder=new TextDecoder();
     const meta={id:'chatcmpl-'+requestId,created:Math.floor(Date.now()/1000),model:body.model};
     type Completed=Extract<StreamEvent,{event:'run.completed'}>['data'];
-    let completion:Completed|undefined,denied=false;
+    let completion:Completed|undefined,denied=false,budget=false;
     async function consume(emit?:(data:unknown)=>void){
       // The internal chat route emits one complete SSE frame per enqueue.
       for(;;){
@@ -168,6 +170,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
         const frame=decoder.decode(item.value);
         const event=frame.match(/\nevent: ([^\n]+)\n/)?.[1];
         if(event==='gate.notice')denied=true;
+        if(event==='run.failed'&&frame.includes('"BUDGET_HARD_LIMIT"'))budget=true;
         if(event==='run.failed'&&frame.includes('"GATE_BLOCKED"'))denied=true;
         if(event==='run.completed')completion=JSON.parse(frame.split('\ndata: ')[1]!) as Completed;
         if(event==='assistant.delta'&&emit){
@@ -181,6 +184,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
       return {prompt_tokens:u.inputTokens,completion_tokens:u.outputTokens,total_tokens:u.totalTokens};
     }
     function failure(){
+      if(budget)return error('Budget limit exceeded');
       return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
     }
     if(body.stream){
@@ -212,7 +216,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     }
     try{
       const result=await consume();
-      if(!result)return c.json(failure(),pool?.exhausted?429:denied?403:502);
+      if(!result)return c.json(failure(),budget||pool?.exhausted?429:denied?403:502);
       return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:tools?.calls.size?'tool_calls':'stop',
         message:{role:'assistant',content:result.message.content,...(tools?.calls.size?{tool_calls:[...tools.calls.values()]}:{})}}],usage:usage(result)});
     }finally{reader.releaseLock()}

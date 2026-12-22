@@ -250,3 +250,43 @@ test('in-flight allowances count across keys, settle once against dispatch time 
   assert.equal(readUsage(db,{...slot,period:'month'},now).used,1);
   assert.equal(readUsage(db,{...slot,period:'lifetime'},now).used,3);
 });
+
+for(const scope of ['user','group'] as const){
+  test('gateway stops at the '+scope+' budget before dispatch and shares user throttles across keys',async t=>{
+    const now=Date.now();
+    t.mock.method(Date,'now',()=>now);
+    const tenantId=randomUUID() as TenantId,userId=randomUUID(),scopeId=scope==='user'?userId:randomUUID();
+    provisionTenant(db,{tenantId,ownerUserId:userId,slug:'cap-'+userId.slice(0,8),tenantName:'Budget',
+      ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now});
+    if(scope==='group'){
+      db.prepare("INSERT INTO groups(id,tenant_id,name,is_system,created_at,updated_at) VALUES(?,?,'Team',0,?,?)").run(scopeId,tenantId,now,now);
+      db.prepare("INSERT INTO group_members(tenant_id,group_id,user_id,source,created_at) VALUES(?,?,?,'manual',?)").run(tenantId,scopeId,userId,now);
+    }
+    db.prepare("INSERT INTO budgets(id,tenant_id,scope_type,scope_id,period,metric,hard_limit,timezone,created_at,updated_at) VALUES(?,?,?,?,'daily','tokens',5,'UTC',?,?)")
+      .run(randomUUID(),tenantId,scope,scopeId,now,now);
+    db.prepare('UPDATE tenant_settings SET requests_per_minute=1 WHERE tenant_id=?').run(tenantId);
+    setTenantProviderCredential(db,{tenantId,provider:"openai",secret:"unused-fixture-key",key:new Uint8Array(32)});
+    const model=db.prepare("SELECT id FROM model_catalog WHERE tenant_id=? AND provider_key='openai' AND enabled=1 LIMIT 1").pluck().get(tenantId) as string;
+    const app=new Hono<RouteEnv>();
+    app.use('/api/v1/*',async(c,next)=>{c.set('principal',principal(userId,tenantId,randomUUID())!);await next()});
+    process.env.AI_GATEWAY_KEY_CAP='fixture-no-dispatch';
+    const fetch=t.mock.method(globalThis,'fetch',async()=>{throw new Error('must not dispatch')});
+    mountGateway(app,{db,principal,chat:services.chat,forTenant,config:{
+      grants:[{id:'cap',userId,tenantId,models:[model],upstreams:['CAP']}],
+      upstreams:[{id:'CAP',tenantId,provider:'openai',priority:1,quota:5}]}});
+    async function send(){
+      const key=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"cap"}'});
+      const {token}=await key.json() as {token:string};
+      return app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+        body:JSON.stringify({model,messages:[{role:'user',content:'Please prepare a simple meeting agenda for the entire week.'}]})});
+    }
+    const first=await send();
+    assert.equal(first.status,429);
+    assert.match(await first.text(),/budget/i);
+    const second=await send();
+    assert.equal(second.status,429);
+    assert.ok(Number(second.headers.get('retry-after'))>0);
+    assert.equal(fetch.mock.callCount(),0);
+    assert.equal(db.prepare('SELECT count(*) FROM gateway_windows WHERE tenant_id=?').pluck().get(tenantId),0);
+  });
+}
