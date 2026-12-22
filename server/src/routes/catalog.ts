@@ -122,6 +122,8 @@ function adminDefinitions():RouteDefinition[] { return [
   {method:'GET',path:'/admin/settings',operation:'admin.settings.get',access:T,permission:'admin:settings',body:n},
   {method:'PATCH',path:'/admin/settings',operation:'admin.settings.update',access:T,permission:'admin:settings',body:j,ifMatch:true,idempotency:true},
   {method:'POST',path:'/admin/settings/icon',operation:'admin.settings.icon',access:T,permission:'admin:settings',body:'multipart'},
+  {method:'GET',path:'/admin/registrations',operation:'admin.registrations.list',access:T,permission:'admin:users',body:n},
+  {method:'POST',path:'/admin/registrations/:id/decision',operation:'admin.registrations.decide',access:T,permission:'admin:users',body:j,idempotency:true},
   ...resource('/admin/users','admin.users',T,'admin:users','admin:users'),
   {method:'POST',path:'/admin/users/:id/credential-link',operation:'admin.users.credentialLink',access:T,permission:'admin:users',body:j,idempotency:true},
   {method:'POST',path:'/admin/users/:id/force-logout',operation:'admin.users.forceLogout',access:T,permission:'admin:users',body:j,idempotency:true},

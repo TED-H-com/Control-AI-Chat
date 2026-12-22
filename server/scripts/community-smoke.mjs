@@ -1,0 +1,72 @@
+// Run from server after building. Only the SMTP transport is replaced.
+import assert from 'node:assert/strict';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createServer} from 'node:net';
+import nodemailer from 'nodemailer';
+
+const root=mkdtempSync(join(tmpdir(),'rac-community-'));
+process.on('exit',()=>rmSync(root,{recursive:true,force:true}));
+const listener=createServer();
+await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));
+const port=listener.address().port,origin='http://127.0.0.1:'+port;
+await new Promise(resolve=>listener.close(resolve));
+Object.assign(process.env,{NODE_ENV:'test',COMMUNITY_TENANT_SLUG:'community',HOST:'127.0.0.1',PORT:String(port),APP_ORIGIN:origin,
+  DB_PATH:join(root,'community.db'),UPLOAD_DIR:join(root,'uploads'),SMTP_HOST:'mail.invalid',SMTP_FROM:'sender@example.invalid'});
+await import('../dist/test-env.js');
+const messages=[];
+let fail=true;
+nodemailer.createTransport=()=>({async sendMail(message){
+  if(fail)throw new Error('Simulated transport failure');
+  messages.push(message);
+}});
+const {db}=await import('../dist/lib/db.js');
+const {provisionTenant}=await import('../dist/lib/identity/tenant-provision.js');
+const {hashPassword}=await import('../dist/lib/identity/password.js');
+const password=randomBytes(24).toString('base64url'),email='applicant@example.org',ownerEmail='owner@example.org';
+provisionTenant(db,{tenantId:randomUUID(),ownerUserId:randomUUID(),slug:'community',ownerEmail,ownerDisplayName:'Operator',
+  passwordHash:await hashPassword(password),tenantName:'Community',now:Date.now()});
+await import('../dist/index.js');
+const api=(path,body,cookie,key=randomUUID())=>fetch(origin+'/api/v1/'+path,{
+  headers:{Origin:origin,'Content-Type':'application/json','Idempotency-Key':key,...(cookie?{Cookie:cookie}:{})},
+  ...(body?{method:'POST',body:JSON.stringify(body)}:{})});
+const session=response=>response.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ');
+try{
+  assert.deepEqual(await (await api('auth/community')).json(),{enabled:true});
+  const registrations=await Promise.all(Array.from({length:4},()=>api('auth/community',{email,displayName:'Lin'})));
+  for(const r of registrations){assert.equal(r.status,202);assert.equal(session(r),'')}
+  assert.equal((await api('admin/registrations')).status,401);
+  assert.equal((await api('auth/login',{email,password,tenantSlug:'community'})).status,401);
+  const owner=session(await api('auth/login',{email:ownerEmail,password}));
+  assert.ok(owner);
+  const queue=async()=>(await (await api('admin/registrations',null,owner)).json()).items;
+  const pending=await queue();
+  assert.equal(pending.length,1);
+  const path='admin/registrations/'+pending[0].id+'/decision';
+  const decide=()=>api(path,{decision:'approve',role:'owner'},owner);
+  assert.equal((await decide()).status,503);
+  assert.equal((await queue())[0].retry,1);
+  assert.equal(messages.length,0);
+  fail=false;
+  const results=await Promise.all([decide(),decide()]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  assert.equal(messages.length,1);assert.equal(messages[0].to,email);
+  assert.deepEqual(await queue(),[]);
+  const token=messages[0].text.match(/#([\w-]{43})/)[1];
+  const consume=()=>api('auth/password/reset',{token,password});
+  const activation=await consume();
+  assert.equal(activation.status,200);
+  const member=session(await api('auth/login',{email,password,tenantSlug:'community'}));
+  assert.ok(member);
+  assert.ok((await consume()).status>=400);
+  assert.equal((await api('admin/registrations',null,member)).status,403);
+  assert.equal((await api('models',null,member)).status,200);
+  const role=db.prepare('SELECT r.key FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id WHERE u.email=?').pluck().all(email);
+  assert.deepEqual(role,['member']);
+  assert.equal(db.prepare('SELECT count(*) FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE u.email=?').pluck().get(email),1);
+  assert.equal((await api('auth/login',{email,password,tenantSlug:'community'})).status,200);
+  console.log('PASS application, approval, SMTP retry, activation, login, permissions and model access');
+}catch(error){console.error(error);process.exit(1)}
+finally{process.kill(process.pid,'SIGTERM')}

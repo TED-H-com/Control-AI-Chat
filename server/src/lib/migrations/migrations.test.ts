@@ -1,3 +1,4 @@
+import { migration008 } from './008_registration_delivery.js';
 import { migration007 } from './007_registration_admission.js';
 import { migration006 } from './006_gateway_stream_leases.js';
 import { migration005 } from './005_gateway_windows.js';
@@ -32,6 +33,7 @@ test('the baseline applies to a fresh database with only current model seeds',()
     {version:5,name:'gateway_windows',checksum_sha256:migration005.checksumSha256},
     {version:6,name:'gateway_stream_leases',checksum_sha256:migration006.checksumSha256},
     {version:7,name:'registration_admission',checksum_sha256:migration007.checksumSha256},
+    {version:8,name:'registration_delivery',checksum_sha256:migration008.checksumSha256},
   ]);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions').pluck().get(),11);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions WHERE effective_to IS NOT NULL').pluck().get(),0);

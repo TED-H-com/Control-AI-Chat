@@ -1,3 +1,4 @@
+import {registrationTarget} from '../identity/registration.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import type Database from 'better-sqlite3';
@@ -373,6 +374,90 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
       if(operation==='admin.legalHolds.release')return legalHoldReleaseIdempotency.execute(operation,request,(tx,at)=>releaseLegalHold(request,deps,tx,at,permit));
       if(operation==='admin.settings.update')return settingsUpdateIdempotency.execute(operation,request,
         (tx,at)=>updateSettings(request,deps,tx,at,permit));
+      if(operation==='admin.registrations.list'){
+        permit(request,'member.invite');
+        const tenant=db(request);
+        if(registrationTarget(deps.database)!==tenant.tenantId)return {body:{items:[]}};
+        const items=tenant.all(deps.database.prepare<[TenantId,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
+          a.requested_at requestedAt,a.decision IS NOT NULL AS retry FROM community_registrations a
+          WHERE a.tenant_id=? AND (a.decision IS NULL OR
+            (a.decision='approve' AND a.delivery_until<=? AND EXISTS(SELECT 1 FROM users u
+              WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
+              AND u.status='invited' AND u.deleted_at IS NULL)))
+          ORDER BY a.requested_at,a.id LIMIT 100`),now());
+        return {headers:{'Cache-Control':'no-store'},body:{items}};
+      }
+      if(operation==='admin.registrations.decide'){
+        permit(request,'member.invite');
+        const tenant=db(request),id=request.params.id!,decision=b(request).decision;
+        if(registrationTarget(deps.database)!==tenant.tenantId)throw new AdminError(404,'Registration not configured');
+        if(decision!=='approve'&&decision!=='reject')throw new AdminError(422,'Choose approve or reject');
+        if(decision==='approve'&&!deps.mailer)throw new AdminError(503,'Configure mail delivery first','SERVICE_UNAVAILABLE');
+        // Only a committed decision may release an invitation. Replay data contains no bearer.
+        const outbox:{mail?:{url:string;email:string;locale:Locale;digest:string;expires:number}}={};
+        const result=invitationIdempotency.execute(operation,request,(tx,at)=>{
+          const row=tenant.get(deps.database.prepare<[TenantId,string],{email:string;displayName:string;locale:Locale;
+            decision:string|null;invited_user_id:string|null;delivery_until:number}>(`SELECT email,display_name displayName,locale,
+            decision,invited_user_id,delivery_until FROM community_registrations WHERE tenant_id=? AND id=?`),id);
+          if(!row)throw new AdminError(404,'Application not found');
+          const actor=request.tenant!.principal.userId;
+          if(decision==='reject'){
+            if(row.decision!==null)throw new AdminError(409,'Already reviewed');
+            tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+              SET decision='reject',reviewer_id=?,reviewed_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?`),actor,at,id);
+            return {status:204};
+          }
+          const first=row.decision===null;
+          const account=tenant.get(deps.statements.getUserByEmail,row.email);
+          if(first?!!account:row.decision!=='approve'||row.delivery_until>at||!account||account.status!=='invited'||
+            account.id!==row.invited_user_id)
+            throw new AdminError(409,'Application already reviewed');
+          const created=first?createUser({...request,body:{email:row.email,displayName:row.displayName,locale:row.locale,role:'member'}},
+            deps,tx,at,permit):null;
+          const userId=created?(created.body as {item:{id:string}}).item.id:row.invited_user_id!;
+          const roles=tenant.all(deps.statements.listUserRoles,userId);
+          if(roles.length!==1||roles[0]?.key!=='member')throw new AdminError(409,'Invitation role changed');
+          if(first){
+            const group=tenant.get(deps.database.prepare<[TenantId],{id:string}>(`SELECT id FROM groups
+              WHERE tenant_id=? AND is_system=1 AND deleted_at IS NULL ORDER BY created_at,id LIMIT 1`));
+            if(!group)throw new AdminError(409,'The default member group is unavailable');
+            tenant.run(deps.statements.addMember,at,group.id,userId);
+          }
+          const link=created?(created.body as {setup:DeliveredCredentialLink}).setup:
+            issueCredentialLinkInTransaction(deps.database,{tenantId:tenant.tenantId,userId,purpose:'setup',issuedByUserId:actor,
+              lifetimeMs:SETUP_LINK_TTL_MS,appOrigin:deps.appOrigin,now:at});
+          const url=link.url,expires=typeof link.expiresAt==='string'?Date.parse(link.expiresAt):link.expiresAt;
+          const digest=createHash('sha256').update(new URL(url).hash.slice(1)).digest('hex');
+          tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+            SET decision='approve',reviewer_id=?,reviewed_at=?,invited_user_id=?,delivery_until=?,activation_digest=?,sent_at=NULL
+            WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?`),actor,at,userId,at+60_000,digest,id);
+          outbox.mail={url,email:row.email,locale:row.locale,digest,expires};
+          return {status:first?201:200,headers:{'Cache-Control':'no-store'},body:{approved:true}};
+        });
+        const mail=outbox.mail;
+        if(!mail){
+          if(result.status!==204&&!tenant.get(deps.database.prepare<[TenantId,string],Row>(
+            'SELECT id FROM community_registrations WHERE tenant_id=? AND id=? AND sent_at IS NOT NULL'),id))
+            throw new AdminError(409,'Check delivery status before retrying');
+          return result;
+        }
+        let sent=false;
+        try{
+          const workspace=deps.database.prepare<[string],{name:string}>('SELECT name FROM tenants WHERE id=?').get(tenant.tenantId)!;
+          await deps.mailer!.send(credentialMail({to:mail.email,locale:mail.locale,workspaceName:workspace.name,purpose:'setup',
+            url:mail.url,expiresAt:mail.expires,timeZone:'UTC'}));
+          sent=now()<mail.expires;
+        }catch{sent=false}
+        const updated=tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+          SET delivery_until=?,sent_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND activation_digest=?`),
+          sent?mail.expires:0,sent?now():null,id,mail.digest);
+        if(!sent||updated.changes!==1){
+          deps.database.prepare('UPDATE credential_links SET superseded_at=? WHERE tenant_id=? AND token_sha256=? AND consumed_at IS NULL')
+            .run(now(),tenant.tenantId,mail.digest);
+          throw new AdminError(503,'Invitation delivery failed. Retry from the review list.','SERVICE_UNAVAILABLE');
+        }
+        return result;
+      }
       if(operation==='admin.users.create'){
         const result=invitationIdempotency.execute(operation,request,(tx,at)=>createUser(request,deps,tx,at,permit));
         return finishCredentialDelivery(result,request,deps);
