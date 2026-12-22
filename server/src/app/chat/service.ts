@@ -440,6 +440,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
   }
 
   async *streamProvider(tenant:TenantContext,_request:unknown,authorized:{preflightDecisionId:string;reservationId:string;effectiveText:string},signal:AbortSignal):AsyncIterable<ProviderChunk> {
+    signal.throwIfAborted();
     const state=[...this.#runs.values()].find(x=>x.tenantId===tenant.principal.tenantId&&x.userId===tenant.principal.userId&&x.preflight?.evaluationId===authorized.preflightDecisionId);
     if(!state||state.reservation?.reservationId!==authorized.reservationId) throw new Error('Provider request is not gate and budget authorized');
     assertProviderTransportAuthorized(state.preflight!);

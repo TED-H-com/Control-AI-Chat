@@ -10,6 +10,23 @@ import { streamAuthorized,type ChatGateResult,type ChatPipelineServices,type Cha
 export type { ChatPipelineServices,ChatGateResult,ChatReservation,ProviderChunk } from '../app/chat/pipeline.js';
 
 const encoder=new TextEncoder();
+function chatEventStream(parent:AbortSignal,produce:(signal:AbortSignal,send:(frame:Uint8Array)=>void,abort:()=>void)=>Promise<void>){
+  const controller=new AbortController();
+  const signal=AbortSignal.any([parent,controller.signal]);
+  let cancelled=false;
+  return new ReadableStream<Uint8Array>({
+    async start(output){
+      try{
+        await produce(signal,data=>{if(!cancelled)output.enqueue(data)},()=>controller.abort());
+        if(!cancelled)output.close();
+      }catch(error){
+        if(!cancelled)output.error(error);
+      }
+    },
+    cancel(reason){cancelled=true;controller.abort(reason)}
+  });
+}
+
 function frame(id:number,event:StreamEvent):Uint8Array { return encoder.encode(`id: ${id}\nevent: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); }
 function terminal(action:GateAction):boolean { return action==='block'||action==='warn'||action==='require_approval'; }
 function canonical(value:unknown):string { if(value===null||typeof value!=='object')return JSON.stringify(value);if(Array.isArray(value))return`[${value.map(canonical).join(',')}]`;return`{${Object.entries(value as Record<string,unknown>).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>`${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`; }
@@ -60,20 +77,22 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
         }
         throw error;
       }
-      const abort=new AbortController(); c.req.raw.signal.addEventListener('abort',()=>abort.abort(),{once:true});
-      if(prepared.replay){const stream=new ReadableStream<Uint8Array>({async start(controller){try{for await(const item of services.replay(tenant,prepared.run.id,0,abort.signal))controller.enqueue(frame(item.id,item.event));}finally{controller.close();}}});return new Response(stream,{status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no','X-API-Version':'1','X-Request-Id':tenant.requestId}});}
+      if(prepared.replay){const stream=chatEventStream(c.req.raw.signal,async(signal,send)=>{
+        for await(const item of services.replay(tenant,prepared.run.id,0,signal))send(frame(item.id,item.event));
+      });return new Response(stream,{status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no','X-API-Version':'1','X-Request-Id':tenant.requestId}});}
       let eventId=0; let lastWrite=Date.now(); let closed=false;
-      const stream=new ReadableStream<Uint8Array>({async start(controller){
-        const emit=async(event:StreamEvent):Promise<void>=>{ if(closed)return; const id=++eventId; await services.persistEvent(tenant,prepared.run.id,id,event); controller.enqueue(frame(id,event)); lastWrite=Date.now(); };
+      const stream=chatEventStream(c.req.raw.signal,async(signal,send,abort)=>{
+        const emit=async(event:StreamEvent):Promise<void>=>{ if(closed)return; const id=++eventId; await services.persistEvent(tenant,prepared.run.id,id,event); send(frame(id,event)); lastWrite=Date.now(); };
         let reservation:ChatReservation|null=null,lastReservationHeartbeat=Date.now(),delivered=0;
         const heartbeat=setInterval(()=>{
           const now=Date.now();
-          if(!closed&&now-lastWrite>=15_000){controller.enqueue(encoder.encode(`: keepalive ${now}\n\n`));lastWrite=now;}
-          if(!closed&&reservation&&services.heartbeatReservation&&now-lastReservationHeartbeat>=60_000){lastReservationHeartbeat=now;void services.heartbeatReservation(tenant,prepared.run,reservation).catch(()=>abort.abort());}
+          if(!closed&&now-lastWrite>=15_000){send(encoder.encode(`: keepalive ${now}\n\n`));lastWrite=now;}
+          if(!closed&&reservation&&services.heartbeatReservation&&now-lastReservationHeartbeat>=60_000){lastReservationHeartbeat=now;void services.heartbeatReservation(tenant,prepared.run,reservation).catch(()=>abort());}
         },1000);
         try {
           await emit({event:'run.created',data:{run:prepared.run}}); await emit({event:'run.status',data:{runId:prepared.run.id,status:'gating'}});
-          const pre=await services.gate(tenant,{direction:'outbound',text:prepared.outboundText,runId:prepared.run.id},abort.signal);
+          signal.throwIfAborted();
+          const pre=await services.gate(tenant,{direction:'outbound',text:prepared.outboundText,runId:prepared.run.id},signal);
           const emitGateNotice=async(result:ChatGateResult):Promise<Extract<StreamEvent,{event:'gate.notice'}>|null>=>{
             if(result.action==='allow'||result.action==='flag')return null;
             const notice:Extract<StreamEvent,{event:'gate.notice'}>={event:'gate.notice',data:{runId:prepared.run.id,direction:result.direction??'outbound',action:result.action,
@@ -88,15 +107,16 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
             else { const error=errorEnvelope('GATE_BLOCKED','The request was blocked by policy',tenant.requestId).error; await services.fail(tenant,prepared.run,null,error,{partialMessageId:null,...(preflightNotice?{gateNotice:preflightNotice.data}:{})}); await services.audit(tenant,prepared.run,'denied',{decisionId:pre.decisionId}); await emit({event:'run.failed',data:{runId:prepared.run.id,error,partialMessageId:null}}); }
             return;
           }
+          signal.throwIfAborted();
           reservation=await services.reserveBudget(tenant,prepared.run);
           await services.dispatchStarted(tenant,prepared.run,reservation);
           await emit({event:'run.status',data:{runId:prepared.run.id,status:'streaming'}}); await emit({event:'message.created',data:{runId:prepared.run.id,message:prepared.assistant}});
-          for await(const event of streamAuthorized(services,tenant,prepared,pre,reservation,abort.signal,false)){
+          for await(const event of streamAuthorized(services,tenant,prepared,pre,reservation,signal,false)){
             if(event.event==='assistant.delta'||event.event==='reasoning.delta')for(const _ of event.data.text)delivered++;
             await emit(event);
           }
         } catch(error) {
-          const cancelled=abort.signal.aborted; const api=governedPipelineError(error,tenant.requestId,cancelled,requestMode);
+          const cancelled=signal.aborted; const api=governedPipelineError(error,tenant.requestId,cancelled,requestMode);
           await services.fail(tenant,prepared.run,reservation,api,{partialMessageId:prepared.assistant.id});
           // Streaming means deltas reach the user before the completion record can be written --
           // a completion cannot be audited before it completes. So when the completion append
@@ -108,8 +128,8 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
           try{await services.audit(tenant,prepared.run,'failure',{cancelled});}
           catch(auditError){console.error(`AUDIT GAP run=${prepared.run.id} tenant=${tenant.principal.tenantId} deliveredCodePoints=${delivered}: the run streamed output but no completion or failure record could be written`,auditError);}
           if(cancelled) await emit({event:'run.cancelled',data:{runId:prepared.run.id,partialMessageId:prepared.assistant.id,usage:null}}); else await emit({event:'run.failed',data:{runId:prepared.run.id,error:api,partialMessageId:prepared.assistant.id}});
-        } finally { closed=true;clearInterval(heartbeat);controller.close(); }
-      }});
+        } finally { closed=true;clearInterval(heartbeat); }
+      });
       return new Response(stream,{status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no','X-API-Version':'1','X-Request-Id':tenant.requestId}});
     });
   }
@@ -117,7 +137,9 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
     const tenant=c.get('tenant');if(!tenant)return apiError(c,401,'UNAUTHENTICATED','Authentication required');
     const raw=c.req.header('Last-Event-ID')??c.req.query('after')??'0';const after=Number(raw);if(!Number.isInteger(after)||after<0)return apiError(c,400,'INVALID_REQUEST','Invalid event cursor');
     if(!await services.getRun(tenant,c.req.param('id')))return apiError(c,404,'RESOURCE_NOT_FOUND','Run not found');
-    const stream=new ReadableStream<Uint8Array>({async start(controller){try{for await(const item of services.replay(tenant,c.req.param('id'),after,c.req.raw.signal))controller.enqueue(frame(item.id,item.event));}finally{controller.close();}}});
+    const stream=chatEventStream(c.req.raw.signal,async(signal,send)=>{
+        for await(const item of services.replay(tenant,c.req.param('id'),after,signal))send(frame(item.id,item.event));
+      });
     return new Response(stream,{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no'}});
   });
   // Confirming a warning resumes the run the warning stopped, so it answers with the same event
@@ -128,14 +150,13 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
     if(!tenant.principal.permissions.has('chat:use'))return apiError(c,403,'FORBIDDEN','Insufficient permission');
     const begun=await beginWarningConfirmation(confirmations,tenant,c.req.param('token'));
     if(!begun.ok)return apiError(c,begun.status,begun.code,begun.message);
-    const abort=new AbortController();c.req.raw.signal.addEventListener('abort',()=>abort.abort(),{once:true});
     let eventId=0,lastWrite=Date.now(),closed=false;
-    const stream=new ReadableStream<Uint8Array>({async start(controller){
-      const heartbeat=setInterval(()=>{if(!closed&&Date.now()-lastWrite>=15_000){controller.enqueue(encoder.encode(`: keepalive ${Date.now()}\n\n`));lastWrite=Date.now();}},1000);
-      try{ for await(const event of resumeConfirmedRun(confirmations,tenant,begun.prepared,abort.signal)){
-        const id=++eventId;await services.persistEvent(tenant,begun.prepared.run.id,id,event);controller.enqueue(frame(id,event));lastWrite=Date.now(); } }
-      finally{ closed=true;clearInterval(heartbeat);controller.close(); }
-    }});
+    const stream=chatEventStream(c.req.raw.signal,async(signal,send)=>{
+      const heartbeat=setInterval(()=>{if(!closed&&Date.now()-lastWrite>=15_000){send(encoder.encode(`: keepalive ${Date.now()}\n\n`));lastWrite=Date.now();}},1000);
+      try{ for await(const event of resumeConfirmedRun(confirmations,tenant,begun.prepared,signal)){
+        const id=++eventId;await services.persistEvent(tenant,begun.prepared.run.id,id,event);send(frame(id,event));lastWrite=Date.now(); } }
+      finally{ closed=true;clearInterval(heartbeat); }
+    });
     return new Response(stream,{status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no','X-API-Version':'1','X-Request-Id':tenant.requestId}});
   });
   return app;
