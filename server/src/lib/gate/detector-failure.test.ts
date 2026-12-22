@@ -40,3 +40,16 @@ test('detector failure preserves every applicable rule and the configured failur
     for(const match of verdict.matches)assert.equal(match.category,timeout?'detector_timeout':'detector_failed');
   }
 });
+
+test('both passes retain evidence after a closed detector fails and release no content',async()=>{
+  for(const pass of ['preflight','postflight'] as const){
+    const late:Detector={...failingDetector('open',false),id:'later',stage:100,
+      async detect(){return {matches:[],elapsedUs:0,cacheStatus:'miss',degraded:false,diagnostics:['ran_late']}}};
+    const verdict=await new DefaultGateEngine({detectors:[late,failingDetector('closed',false)]})
+      .evaluate(context([rule()],pass));
+    assert.equal(verdict.disposition,'blocked');
+    assert.deepEqual(verdict.failureCodes,['failing-secret_detector_failed_handled','ran_late']);
+    assert.equal(verdict.providerParts,null);
+    assert.equal(verdict.displayParts,null);
+  }
+});
