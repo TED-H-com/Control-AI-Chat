@@ -385,7 +385,7 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
               WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
               AND u.status='invited' AND u.deleted_at IS NULL)))
           ORDER BY a.requested_at,a.id LIMIT 100`),now());
-        return {headers:{'Cache-Control':'no-store'},body:{items}};
+        return {headers:{'Cache-Control':'no-store'},body:{enabled:true,mailConfigured:!!deps.mailer,items}};
       }
       if(operation==='admin.registrations.decide'){
         permit(request,'member.invite');
