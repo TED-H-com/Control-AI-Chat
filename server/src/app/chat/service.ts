@@ -486,7 +486,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const messages=tools&&state.providerMessages?tools.authorizedMessages(state.providerMessages):state.providerMessages;
     if(!messages)throw new Error('Complete provider context was not authorized');
     const entry=this.#catalogEntry(state.model); const resolved=tenant.pool
-      ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key),credentialSource:'byok' as const}
+      ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key,state.reservation),credentialSource:'byok' as const}
       :this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
     // This is the actual registry resolution, not the route's earlier prediction. Persist it against
     // the exact reservation before entering provider code so restart billing can distinguish platform
@@ -521,7 +521,17 @@ export class GovernedChatApplication implements ChatPipelineServices {
       }
       throw error;
     }
-    finally { signal.removeEventListener('abort',relay);this.#aborters.delete(state.run.id); }
+    finally {
+      signal.removeEventListener('abort',relay);
+      this.#aborters.delete(state.run.id);
+      if(tenant.pool){
+        if(!state.usage&&(usage||cumulative||state.providerRequestId)){
+          state.usage=usage??estimateUsage(request,cumulative);
+          this.#recordStateBilling(state,state.usage);
+        }
+        tenant.pool.settle(state.usage?state.usage.inputTokens+state.usage.outputTokens:0,state.providerCostMicrousd??0);
+      }
+    }
   }
 
   async persistEvent(tenant:TenantContext,runId:string,eventId:number,event:StreamEvent):Promise<void>{const state=this.#state(tenant,runId);const list=this.#events.get(runId)??[];list.push({id:eventId,event});if(list.length>256)list.shift();this.#events.set(runId,list);const waiting=this.#eventWaiters.get(runId);if(waiting){this.#eventWaiters.delete(runId);for(const wake of waiting)wake();}if(event.event==='run.status'&&event.data.status==='awaiting_confirmation')this.#scheduleDurableWarningSweep();else if((event.event==='run.status'&&event.data.status==='awaiting_approval')||event.event==='run.completed'||event.event==='run.failed'||event.event==='run.cancelled')this.#cleanupRun(runId);}

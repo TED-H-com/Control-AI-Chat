@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
 import type { RequestPrincipal } from '../shared/api.js';
 import type { RouteEnv } from './types.js';
-import { createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
+import { readUsage,createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
 
 export interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
   modules?:('models'|'chat'|'files'|'tools')[];
@@ -63,7 +63,8 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     const row=settings.get(tenantId);
     const policy:Policy=row?JSON.parse(row.policy):{grants:config.grants.filter(g=>g.tenantId===tenantId),upstreams:[]};
     const upstreams=slots(tenantId).map(s=>policy.upstreams.find(o=>o.id===s.id&&o.provider===s.provider)??s);
-    return {revision:row?.revision??0,tenantId,grants:policy.grants,upstreams,keys:keys.all(tenantId),
+    return {revision:row?.revision??0,tenantId,grants:policy.grants,upstreams,
+      usage:Object.fromEntries(upstreams.map(s=>[s.id,readUsage(db,s,Date.now())])),keys:keys.all(tenantId),
       users:members.all(tenantId),models:catalog.all(tenantId)};
   }
   function validate(tenantId:string,body:Snapshot){
@@ -72,7 +73,7 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     const users=new Set(members.all(tenantId).map(u=>u.id));
     const models=catalog.all(tenantId);
     for(const slot of body.upstreams){
-      if(Object.keys(slot).some(k=>!['id','tenantId','provider','priority','quota'].includes(k)))throw new Error();
+      if(Object.keys(slot).some(k=>!['id','tenantId','provider','priority','quota','period','tokenLimit','costLimitMicros'].includes(k)))throw new Error();
     }
     for(const g of body.grants){
       if(g.tenantId!==tenantId||!users.has(g.userId)||!Array.isArray(g.upstreams)||!g.upstreams.length

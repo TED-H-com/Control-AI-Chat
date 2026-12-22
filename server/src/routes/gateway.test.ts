@@ -212,3 +212,41 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
   assert.equal((await save([grant],3)).status,200);
   assert.equal((await models()).status,401);
 });
+
+import { createPool,readUsage } from './gateway-pool.js';
+
+test('in-flight allowances count across keys, settle once against dispatch time and reset at UTC boundaries',()=>{
+  const tenantId=randomUUID() as TenantId,userId=randomUUID(),id='LIMIT';
+  provisionTenant(db,{tenantId,ownerUserId:userId,slug:'limit-'+userId.slice(0,8),tenantName:'Quota',
+    ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
+  setTenantProviderCredential(db,{tenantId,provider:"openai",secret:"unused-fixture-key",key:new Uint8Array(32)});
+  process.env.AI_GATEWAY_KEY_LIMIT='quota-test-fixture';
+  const slot={id,tenantId,priority:1,provider:'openai' as const,quota:2,period:'day' as const,tokenLimit:20,costLimitMicros:50};
+  let now=Date.parse('2026-01-31T23:59:59Z');
+  const bind=createPool(db,[slot],0,()=>now)({tenantId,upstreams:[id]})!;
+  const issue=()=>{
+    const key=randomUUID();
+    db.prepare('INSERT INTO gateway_keys VALUES(?,?,?,?,?,?)').run(key,tenantId,userId,'g',randomUUID().repeat(2).slice(0,64),now);
+    return bind('m',key);
+  };
+  const claim=(tokens:number,cost:number)=>{
+    const pool=issue();
+    pool.acquire('m','openai',{reservedTotalTokens:tokens,reservedCostMicros:cost});
+    return pool;
+  };
+  const first=claim(15,40);
+  assert.throws(()=>claim(6,1),/quota/);
+  assert.throws(()=>claim(1,11),/quota/);
+  first.settle(2,3);
+  first.settle(0,0);
+  const second=claim(18,47);
+  assert.throws(()=>claim(0,0),/quota/);
+  const prior=now;
+  now+=1000;
+  second.settle(8,10);
+  assert.deepEqual(readUsage(db,slot,prior),{used:2,tokens:10,costMicros:13});
+  assert.equal(readUsage(db,slot,now).used,0);
+  claim(10,20).settle(1,2);
+  assert.equal(readUsage(db,{...slot,period:'month'},now).used,1);
+  assert.equal(readUsage(db,{...slot,period:'lifetime'},now).used,3);
+});
