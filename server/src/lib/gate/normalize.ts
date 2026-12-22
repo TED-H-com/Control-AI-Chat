@@ -34,3 +34,11 @@ export function normalizeText(original:string):NormalizedText {
 }
 export function cpSpan(text:string,startUtf16:number,endUtf16:number):TextSpan {const index=codePointIndex(text);return {start:index.toCodePointOffset(startUtf16),end:index.toCodePointOffset(endUtf16)} }
 export function sliceCodePoints(text:string,span:TextSpan):string{return codePointIndex(text).slice(span)}
+
+export function countCodePoints(text:string):number {
+  let count=0;
+  for(let offset=0;offset<text.length;count++) {
+    offset+=(text.codePointAt(offset)??0)>0xffff?2:1;
+  }
+  return count;
+}

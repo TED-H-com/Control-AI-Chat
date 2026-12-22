@@ -1,3 +1,4 @@
+import { countCodePoints } from './normalize.js';
 import {createHmac,randomUUID} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {deduplicateMatches,strongestAction} from './action.js';
@@ -10,13 +11,6 @@ import type {Detector,DetectorMatch,GateContext,GateDisposition,GateEngine,GateE
 export const POSTFLIGHT_STREAM_HOLDBACK_CODE_POINTS=2048;
 
 // Match JavaScript string iteration without allocating an array for each part.
-function countCodePoints(text:string):number {
-  let count=0;
-  for(let offset=0;offset<text.length;count++) {
-    offset+=(text.codePointAt(offset)??0)>0xffff?2:1;
-  }
-  return count;
-}
 function disposition(pass:GateContext['pass'],action:GateVerdict['action'],confirmed:boolean):GateDisposition{if(pass==='postflight')return action==='block'||action==='require_approval'?'blocked':'release_to_user';if(action==='require_approval')return'pending_approval';if(action==='block')return'blocked';if(action==='warn'&&!confirmed)return'await_user_confirmation';return'allow_provider_call'}
 
 async function runDetector(detector:Detector,context:GateContext,audit?:GateEngineOptions['audit']):Promise<{matches:readonly DetectorMatch[];degraded:boolean;codes:readonly string[]}>{
