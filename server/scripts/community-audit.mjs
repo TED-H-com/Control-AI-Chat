@@ -33,6 +33,20 @@ nodemailer.createTransport=()=>({
     mail.push(message);
   }
 });
+const tenant=db.prepare("SELECT id FROM tenants WHERE slug='community'").pluck().get();
+const {deriveProviderCredentialKey,setTenantProviderCredential}=await import('../dist/lib/providers/tenant-registry.js');
+const {config}=await import('../dist/config.js');
+const keyVersion=config.providerCredentialKeyVersion;
+setTenantProviderCredential(db,{tenantId:tenant,provider:'openai',secret:'fixture-browser-model',keyVersion,
+  key:deriveProviderCredentialKey(config.providerCredentialKey,keyVersion)});
+let modelCalls=0;
+globalThis.fetch=async(url,init)=>{
+  assert.equal(new URL(url).hostname,'api.openai.com');
+  assert.equal(new Headers(init.headers).get('authorization'),'Bearer fixture-browser-model');
+  assert.match(init.body,/orchard/);
+  modelCalls++;
+  return new Response('data: {"type":"response.output_text.delta","output_index":0,"delta":"Pear blossom"}\n\ndata: {"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":8,"output_tokens":6}}}\n\n',{headers:{'Content-Type':'text/event-stream'}});
+};
 await import('../dist/index.js');
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM});
 try{
@@ -103,8 +117,19 @@ try{
     return {login:me.status,admin:admin.status,roles:(await me.json()).membership?.roles};
   });
   assert.deepEqual(access,{login:200,admin:403,roles:['member']});
+  const composer=page.locator('textarea:visible').first();
+  await composer.fill('Name one flower in an orchard.');
+  await page.locator('.ui-send-button').click();
+  const answer=page.getByText('Pear blossom',{exact:true});
+  await answer.waitFor();
+  assert.equal(modelCalls,1);
+  assert.ok(!(await page.locator('body').innerText()).includes('fixture-browser-model'));
+  await page.waitForURL(url=>url.pathname.startsWith('/chat/'));
+  await page.reload();
+  await answer.waitFor();
+  assert.equal(modelCalls,1);
   assert.deepEqual(errors,[]);
-  console.log('PASS tenant provisioning, mobile registration, administrator rejection, failed delivery and retry, member activation');
+  console.log('PASS tenant provisioning, mobile registration, administrator rejection, failed delivery and retry, member activation, chat and reload');
 }catch(error){
   console.error(error);
   await browser.close();
