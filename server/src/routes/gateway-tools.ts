@@ -3,6 +3,13 @@ import type { StreamEvent,ToolSpec,ChatMessage } from '../lib/providers/types.js
 type Call={id:string;type:'function';function:{name:string;arguments:string}};
 const validName=/^[a-zA-Z0-9_-]{1,64}$/;
 const invalid=()=>new Error('Invalid tool protocol');
+const validId=(id:string)=>typeof id==='string'&&/^[!-~]{1,200}$/.test(id);
+function checkArguments(text:string){
+  if(typeof text!=='string')throw invalid();
+  const args=JSON.parse(text);
+  if(!args||Array.isArray(args)||typeof args!=='object')throw invalid();
+}
+
 export class GatewayTools {
   readonly specs:ToolSpec[]=[];
   readonly schema:string;
@@ -30,7 +37,8 @@ export class GatewayTools {
   receive(event:StreamEvent){
     if(event.type==='tool_call_start'){
       if(this.calls.size>=32||this.calls.has(event.index)||!this.specs.some(t=>t.name===event.name)
-        ||!event.callId||event.callId.length>200)throw invalid();
+        ||!Number.isSafeInteger(event.index)||event.index<0||!validId(event.callId)
+        ||[...this.calls.values()].some(c=>c.id===event.callId))throw invalid();
       this.calls.set(event.index,{id:event.callId,type:'function',function:{name:event.name,arguments:''}});
     }else if(event.type==='tool_call_delta'){
       const call=this.calls.get(event.index);
@@ -41,8 +49,7 @@ export class GatewayTools {
   complete(){
     for(const call of this.calls.values()){
       if(!call.function.arguments)call.function.arguments='{}';
-      const args=JSON.parse(call.function.arguments);
-      if(!args||Array.isArray(args)||typeof args!=='object')throw invalid();
+      checkArguments(call.function.arguments);
     }
     return JSON.stringify([...this.calls.values()]);
   }
@@ -50,19 +57,22 @@ export class GatewayTools {
 
 // Keep tool exchanges as quoted conversation data. Only the caller executes functions.
 export function toolHistory(messages:unknown[]):{role:string;content:string}[]{
-  const pending=new Set<string>();
+  const pending=new Set<string>(),seen=new Set<string>();
   const result:{role:string;content:string}[]=[];
   for(const raw of messages){
     const message=raw as {role:string;content:string;tool_calls?:Call[];tool_call_id?:string};
     if(message?.role==='tool'){
       const id=message.tool_call_id;
-      if(!id||!pending.delete(id)||typeof message.content!=='string')throw invalid();
+      if(!id||!pending.delete(id)||typeof message.content!=='string'||!message.content.trim())throw invalid();
       result.push({role:'user',content:JSON.stringify({tool_call_id:id,result:message.content})});
     }else if(message?.role==='assistant'&&message.tool_calls){
-      if(pending.size||!Array.isArray(message.tool_calls)||!message.tool_calls.length)throw invalid();
+      if(pending.size||!Array.isArray(message.tool_calls)||!message.tool_calls.length||message.tool_calls.length>32
+        ||(message.content!=null&&typeof message.content!=='string'))throw invalid();
       for(const call of message.tool_calls){
-        if(!call?.id||typeof call.id!=='string'||pending.has(call.id)||call.type!=='function'
-          ||!validName.test(call.function.name)||typeof call.function.arguments!=='string')throw invalid();
+        if(!validId(call?.id)||seen.has(call.id)||call.type!=='function'
+          ||typeof call.function?.name!=='string'||!validName.test(call.function.name))throw invalid();
+        checkArguments(call.function.arguments);
+        seen.add(call.id);
         pending.add(call.id);
       }
       result.push({role:'assistant',content:JSON.stringify({tool_calls:message.tool_calls,content:message.content})});
