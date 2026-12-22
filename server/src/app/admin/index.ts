@@ -380,7 +380,7 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         if(registrationTarget(deps.database)!==tenant.tenantId)return {body:{items:[]}};
         const items=tenant.all(deps.database.prepare<[TenantId,number,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
           a.requested_at requestedAt,a.decision IS NOT NULL AS retry FROM community_registrations a
-          WHERE a.tenant_id=? AND ((a.decision IS NULL AND a.requested_at>?) OR
+          WHERE a.tenant_id=? AND a.decision IS NOT 'reject' AND ((a.decision IS NULL AND a.requested_at>?) OR
             (a.decision='approve' AND a.delivery_until<=? AND EXISTS(SELECT 1 FROM users u
               WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
               AND u.status='invited' AND u.deleted_at IS NULL)))
