@@ -1,3 +1,4 @@
+import { providerStatement } from './gateway-billing.js';
 import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
 import type { RequestPrincipal } from '../shared/api.js';
@@ -101,6 +102,17 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     await next();
   });
   app.get(path,c=>c.json(snapshot(c.get('principal').tenantId)));
+  app.get(path+'/billing/:id',async c=>{
+    const slot=slots(c.get('principal').tenantId).find(s=>s.id===c.req.param('id'));
+    if(!slot)return c.json({error:{message:'Unknown upstream'}},404);
+    const now=Date.now();
+    try{
+      const statement=await providerStatement(slot,now);
+      if(!statement)return c.json({error:{message:'No billing connection'}},409);
+      const localMicros=readUsage(db,{...slot,period:'month'},now).costMicros;
+      return c.json({...statement,localMicros,differenceMicros:statement.spentMicros-localMicros,asOf:now});
+    }catch{return c.json({error:{message:'Statement unavailable'}},502)}
+  });
   app.put(path,async c=>{
     const {tenantId,userId}=c.get('principal');
     const body=await c.req.json<Snapshot>().catch(()=>null);
