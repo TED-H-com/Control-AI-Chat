@@ -10,34 +10,26 @@ export function getCodePointIndexCacheSize():number{return indexCache.size}
 export function getCodePointIndexBuildCount():number{return indexBuildCount}
 const COMPACT_IGNORED = /[\p{Z}\p{P}\p{Cf}]/gu;
 
-export function normalizeText(original: string): NormalizedText {
-  const source = Array.from(original);
-  const chars: string[] = [];
-  const map: number[] = [];
-  let sourceOffset = 0;
-  for (const point of source) {
-    for (const normalized of point.normalize('NFKC')) {
-      chars.push(normalized);
-      map.push(sourceOffset);
-    }
-    sourceOffset++;
+export function normalizeText(original:string):NormalizedText {
+  const source=Array.from(original);
+  const map:number[]=new Array(source.length);
+  let nfkc='',offset=0;
+  // Normalize each source point independently so combining marks retain their own spans.
+  for(let index=0;index<source.length;index++){
+    const point=source[index]!;
+    const normalized=point.charCodeAt(0)<128?point:point.normalize('NFKC');
+    nfkc+=normalized;
+    if(normalized.length===1)map[offset++]=index;
+    else for(const _ of normalized)map[offset++]=index;
   }
-
-  const nfkc = chars.join('');
-  const folded = nfkc.toLocaleLowerCase('und');
+  map.length=offset;
+  const folded=nfkc.toLocaleLowerCase('und');
   return {
-    original,
-    codePoints: source,
-    nfkc,
-    folded,
-    compact: folded.replace(COMPACT_IGNORED, ''),
-    nfkcToOriginal: map,
-    toOriginalSpan(span) {
-      if (span.start < 0 || span.end <= span.start || span.end > map.length) {
-        throw new RangeError('gate_invalid_normalized_span');
-      }
-      return { start: map[span.start] ?? 0, end: (map[span.end - 1] ?? source.length - 1) + 1 };
-    },
+    original,codePoints:source,nfkc,folded,compact:folded.replace(COMPACT_IGNORED,''),nfkcToOriginal:map,
+    toOriginalSpan(span){
+      if(span.start<0||span.end<=span.start||span.end>map.length)throw new RangeError('gate_invalid_normalized_span');
+      return {start:map[span.start]??0,end:(map[span.end-1]??source.length-1)+1};
+    }
   };
 }
 export function cpSpan(text:string,startUtf16:number,endUtf16:number):TextSpan {const index=codePointIndex(text);return {start:index.toCodePointOffset(startUtf16),end:index.toCodePointOffset(endUtf16)} }
