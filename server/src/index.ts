@@ -1,3 +1,5 @@
+import { mountGateway } from './routes/gateway.js';
+import { principal } from './integration-services.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono } from 'hono';
@@ -58,6 +60,11 @@ const allowedOrigins=new Set([config.appOrigin.toLowerCase(),...(config.nodeEnv=
 app.use('/api/v1/*',apiV1CsrfProtection({allowedOrigins}));
 // MOUNT: tenant chat, project, skill, and file routes
 // MOUNT: gate, governance, audit, and admin routes
+const gatewayConfig=process.env.AI_GATEWAY_CONFIG;
+function readGatewayConfig(raw:string){
+  try{return JSON.parse(raw)}catch{throw new Error('Invalid AI_GATEWAY_CONFIG JSON')}
+}
+mountGateway(app,{db,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
 app.route('/api/v1',createV1Routes(services));
 
 const webRoot = resolve(process.cwd(),'../web/dist');

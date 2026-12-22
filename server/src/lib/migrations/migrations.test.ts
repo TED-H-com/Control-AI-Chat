@@ -1,3 +1,4 @@
+import { migration002 } from './002_gateway_keys.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -20,6 +21,7 @@ test('the baseline applies to a fresh database with only current model seeds',()
   runMigrations(db);
   assert.deepEqual(db.prepare('SELECT version,name,checksum_sha256 FROM schema_version').all(),[
     {version:1,name:'baseline',checksum_sha256:migration001.checksumSha256},
+    {version:2,name:'gateway_keys',checksum_sha256:migration002.checksumSha256},
   ]);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions').pluck().get(),11);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions WHERE effective_to IS NOT NULL').pluck().get(),0);
@@ -64,7 +66,7 @@ test('a database whose version-1 migration has a different name is refused',()=>
 test('a migration ledger newer than this build is refused',()=>{
   const db=database();
   runMigrations(db);
-  db.prepare("INSERT INTO schema_version VALUES(2,'future',?,0,0)").run('2'.repeat(64));
+  db.prepare("INSERT INTO schema_version SELECT max(version)+1,'future',?,0,0 FROM schema_version").run('2'.repeat(64));
   assert.throws(()=>runMigrations(db),/database is newer than this build/u);
   db.close();
 });

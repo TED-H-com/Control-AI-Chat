@@ -50,7 +50,7 @@ export const retentionPolicy=createTenantRetentionPolicy(db);
 export const audit = createAuditService({database:db,ipHmacKey:key('ip'),transcriptKey:tenantId=>key(`transcript:${tenantId}`),retentionPolicy});
 
 function body(request:RouteRequest):Record<string,unknown> { return typeof request.body==='object'&&request.body!==null ? request.body as Record<string,unknown> : {}; }
-function principal(userId:string,tenantId:string,sessionId:string):RequestPrincipal|null {
+export function principal(userId:string,tenantId:string,sessionId:string):RequestPrincipal|null {
   const account=db.prepare<[string,string],{user_status:string;tenant_status:string}>('SELECT u.status user_status,t.status tenant_status FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=? AND u.id=? AND u.deleted_at IS NULL').get(tenantId,userId);
   if(!account||account.user_status!=='active'||account.tenant_status!=='active')return null;
   const rows=db.prepare<[string,string],{role:string;permission_key:string|null}>(`SELECT r.key role,rp.permission_key FROM user_roles ur JOIN roles r ON r.id=ur.role_id LEFT JOIN role_permissions rp ON rp.role_id=r.id WHERE ur.tenant_id=? AND ur.user_id=?`).all(tenantId,userId);
