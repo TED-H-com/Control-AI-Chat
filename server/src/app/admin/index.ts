@@ -1,4 +1,4 @@
-import {registrationTarget} from '../identity/registration.js';
+import {APPLICATION_TTL_MS,registrationTarget} from '../identity/registration.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import type Database from 'better-sqlite3';
@@ -376,15 +376,15 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         (tx,at)=>updateSettings(request,deps,tx,at,permit));
       if(operation==='admin.registrations.list'){
         permit(request,'member.invite');
-        const tenant=db(request);
+        const tenant=db(request),at=now();
         if(registrationTarget(deps.database)!==tenant.tenantId)return {body:{items:[]}};
-        const items=tenant.all(deps.database.prepare<[TenantId,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
+        const items=tenant.all(deps.database.prepare<[TenantId,number,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
           a.requested_at requestedAt,a.decision IS NOT NULL AS retry FROM community_registrations a
-          WHERE a.tenant_id=? AND (a.decision IS NULL OR
+          WHERE a.tenant_id=? AND ((a.decision IS NULL AND a.requested_at>?) OR
             (a.decision='approve' AND a.delivery_until<=? AND EXISTS(SELECT 1 FROM users u
               WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
               AND u.status='invited' AND u.deleted_at IS NULL)))
-          ORDER BY a.requested_at,a.id LIMIT 100`),now());
+          ORDER BY a.requested_at,a.id LIMIT 100`),at-APPLICATION_TTL_MS,at);
         return {headers:{'Cache-Control':'no-store'},body:{enabled:true,mailConfigured:!!deps.mailer,items}};
       }
       if(operation==='admin.registrations.decide'){
@@ -396,10 +396,11 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         // Only a committed decision may release an invitation. Replay data contains no bearer.
         const outbox:{mail?:{url:string;email:string;locale:Locale;digest:string;expires:number}}={};
         const result=invitationIdempotency.execute(operation,request,(tx,at)=>{
-          const row=tenant.get(deps.database.prepare<[TenantId,string],{email:string;displayName:string;locale:Locale;
-            decision:string|null;invited_user_id:string|null;delivery_until:number}>(`SELECT email,display_name displayName,locale,
+          const row=tenant.get(deps.database.prepare<[TenantId,string],{email:string;displayName:string;locale:Locale;requested_at:number;
+            decision:string|null;invited_user_id:string|null;delivery_until:number}>(`SELECT email,display_name displayName,locale,requested_at,
             decision,invited_user_id,delivery_until FROM community_registrations WHERE tenant_id=? AND id=?`),id);
           if(!row)throw new AdminError(404,'Application not found');
+          if(!row.decision&&row.requested_at<=at-APPLICATION_TTL_MS)throw new AdminError(409,'Application expired');
           const actor=request.tenant!.principal.userId;
           if(decision==='reject'){
             if(row.decision!==null)throw new AdminError(409,'Already reviewed');

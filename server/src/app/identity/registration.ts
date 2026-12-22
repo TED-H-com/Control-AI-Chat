@@ -5,6 +5,7 @@ import {LOCALES} from '../../shared/api.js';
 import {normalizeEmail} from '../../lib/identity/password.js';
 
 const hour=3_600_000,day=24*hour;
+export const APPLICATION_TTL_MS=30*day;
 const headers={'Cache-Control':'no-store',Pragma:'no-cache'};
 
 // Target selection is controlled only by the operator. No client slug or tenant ID is accepted.
@@ -39,8 +40,15 @@ export function communityRegistration(db:Database.Database,request:RouteRequest,
       expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END
       WHERE expires_at<=? OR attempts<20 RETURNING attempts`).get(network,at+hour,at,at,at);
     if(!allowed)return error(429,'RATE_LIMITED','Try again later');
+    const cutoff=at-APPLICATION_TTL_MS;
+    // Reclaim this mailbox even when a bulk expiry exceeds the bounded sweep.
+    db.prepare('DELETE FROM community_registrations WHERE tenant_id=? AND email=? AND decision IS NULL AND requested_at<=?')
+      .run(target,email,cutoff);
     db.prepare(`DELETE FROM community_registrations WHERE id IN (
-      SELECT id FROM community_registrations WHERE coalesce(reviewed_at,requested_at)<? LIMIT 64)`).run(at-30*day);
+      SELECT a.id FROM community_registrations a WHERE coalesce(a.reviewed_at,a.requested_at)<=?
+        AND NOT EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id
+          AND u.status='invited' AND u.deleted_at IS NULL)
+      LIMIT 64)`).run(cutoff);
     db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest)
       SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM users WHERE tenant_id=? AND email=?)
       AND NOT EXISTS(SELECT 1 FROM community_registrations WHERE tenant_id=? AND email=? AND reviewed_at>?)

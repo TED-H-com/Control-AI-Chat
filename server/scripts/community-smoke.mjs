@@ -59,6 +59,15 @@ try{
   assert.equal((await decide()).status,503);
   assert.equal((await queue())[0].retry,1);
   assert.equal(messages.length,0);
+  // Cleanup must never strand an approved, still-unactivated identity.
+  const stale=Date.now()-31*86_400_000;
+  db.prepare('UPDATE community_registrations SET requested_at=?,reviewed_at=? WHERE id=?').run(stale,stale,pending[0].id);
+  await api('auth/community',{email:'stale@example.org',displayName:'Stale'});
+  const staleId=db.prepare('SELECT id FROM community_registrations WHERE email=?').pluck().get('stale@example.org');
+  assert.deepEqual((await queue()).map(row=>row.id),[pending[0].id,staleId]);
+  db.prepare('UPDATE community_registrations SET requested_at=? WHERE id=?').run(stale,staleId);
+  assert.deepEqual((await queue()).map(row=>row.id),[pending[0].id]);
+  assert.equal((await api('admin/registrations/'+staleId+'/decision',{decision:'approve'},owner)).status,409);
   fail=false;
   const results=await Promise.all([decide(),decide()]);
   assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
