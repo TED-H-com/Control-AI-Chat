@@ -28,7 +28,7 @@ export function CommunityRegistrations({timeZone,onChanged}:{timeZone:string;onC
       await onChanged();
     }catch(caught){
       // Retain the intent after a lost response. A confirmed failed delivery needs a fresh dispatch.
-      if(caught instanceof ApiClientError&&caught.status===503)setWrite(createAdminWrite);
+      if(caught instanceof ApiClientError&&caught.status===503)setWrite(()=>createAdminWrite());
       setError(t('community.reviewError'));
     }finally{await load();setBusy(false)}
   }

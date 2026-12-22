@@ -1,0 +1,102 @@
+// Build server and web, then run from server with CHROMIUM set to the browser executable.
+import nodemailer from 'nodemailer';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import assert from 'node:assert/strict';
+
+const root=mkdtempSync(join(tmpdir(),'community-browser-'));
+process.on('exit',()=>rmSync(root,{recursive:true,force:true}));
+const listener=createServer();
+await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));
+const port=listener.address().port,base='http://127.0.0.1:'+port;
+await new Promise(resolve=>listener.close(resolve));
+const {chromium}=createRequire(new URL('../../web/package.json',import.meta.url))('playwright-core');
+Object.assign(process.env,{NODE_ENV:'test',HOST:'127.0.0.1',PORT:String(port),APP_ORIGIN:base,
+  DB_PATH:join(root,'test.db'),UPLOAD_DIR:join(root,'uploads'),JWT_SECRET:randomBytes(32).toString('hex'),
+  COMMUNITY_TENANT_SLUG:'community',SMTP_HOST:'test.invalid',SMTP_FROM:'no-reply@example.invalid'});
+await import('../dist/test-env.js');
+const {db}=await import('../dist/lib/db.js');
+const {provisionTenant}=await import('../dist/lib/identity/tenant-provision.js');
+const {hashPassword}=await import('../dist/lib/identity/password.js');
+const owner='owner@mail.example',ownerPassword=randomBytes(24).toString('base64url'),email='applicant@mail.example';
+provisionTenant(db,{tenantId:randomUUID(),ownerUserId:randomUUID(),slug:'community',ownerEmail:owner,ownerDisplayName:'Operator',
+  passwordHash:await hashPassword(ownerPassword),tenantName:'Community',now:Date.now()});
+const mail=[];
+let failOnce=true;
+nodemailer.createTransport=()=>({
+  async sendMail(message){
+    if(failOnce){failOnce=false;throw new Error('Delivery unavailable')}
+    mail.push(message);
+  }
+});
+await import('../dist/index.js');
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM});
+try{
+  const page=await browser.newPage({locale:'zh-TW',viewport:{width:390,height:844}});
+  const admin=await browser.newPage({locale:'en'});
+  const errors=[];
+  for(const tab of [page,admin]){
+    tab.setDefaultTimeout(15000);
+    tab.on('pageerror',e=>errors.push(e.message));
+  }
+  await page.goto(base+'/login');
+  await page.locator('a[href="/login?register=community"]').click();
+  const apply=async address=>{
+    await page.locator('input[name=displayName]').fill('New member');
+    await page.locator('input[type=email]').fill(address);
+    await page.locator('form button[type=submit]').click();
+    await page.locator('.ui-login__form').getByRole('status').waitFor();
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  };
+  await apply(email);
+  await page.goto(base+'/login?register=community');
+  await apply('decline@mail.example');
+  assert.equal(mail.length,0);
+  await admin.goto(base+'/login?returnTo=/admin/users');
+  await admin.locator('input[type=email]').fill(owner);
+  await admin.locator('input[type=password]').fill(ownerPassword);
+  await admin.locator('input[type=password]').press('Enter');
+  const item=address=>admin.locator('.ui-registration').filter({hasText:address});
+  await item('decline@mail.example').locator('[value=reject]').click();
+  await item('decline@mail.example').waitFor({state:'detached'});
+  assert.equal(mail.length,0);
+  await item(email).locator('[value=approve]').click();
+  await item(email).getByRole('button',{name:'Resend invitation'}).waitFor();
+  assert.equal(mail.length,0);
+  await item(email).locator('[value=approve]').click();
+  await item(email).waitFor({state:'detached'});
+  assert.equal(mail.length,1);assert.equal(mail[0].to,email);
+  const link=mail[0].text.match(/https?:\/\/[^\s]+#[\w-]+/u)[0];
+  assert.equal(new URL(link).origin,base);
+  await page.goto(link);
+  const password=randomBytes(24).toString('base64url');
+  await page.locator('input[type=password]').first().waitFor();
+  assert.equal(new URL(page.url()).hash,'');
+  for(const field of await page.locator('input[type=password]').all())await field.fill(password);
+  await page.locator('input[type=password]').last().press('Enter');
+  await page.waitForURL(url=>url.pathname==='/login'&&url.searchParams.has('notice'));
+  await page.locator('input[type=email]').fill(email);
+  await page.locator('input[type=password]').fill(password);
+  await page.locator('input[type=password]').press('Enter');
+  await page.waitForURL(url=>url.pathname==='/' ||url.pathname==='/chat');
+  // Exercise the browser cookie jar. The Node request helper omits Secure
+  // cookies on numeric loopback even when the browser accepts them.
+  const access=await page.evaluate(async()=>{
+    const me=await fetch('/api/v1/auth/me');
+    const admin=await fetch('/api/v1/admin/registrations');
+    return {login:me.status,admin:admin.status,roles:(await me.json()).membership?.roles};
+  });
+  assert.deepEqual(access,{login:200,admin:403,roles:['member']});
+  assert.deepEqual(errors,[]);
+  console.log('PASS tenant provisioning, mobile registration, administrator rejection, failed delivery and retry, member activation');
+}catch(error){
+  console.error(error);
+  await browser.close();
+  process.exit(1);
+}
+await browser.close();
+process.kill(process.pid,'SIGTERM');
