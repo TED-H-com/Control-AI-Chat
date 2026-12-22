@@ -290,3 +290,31 @@ for(const scope of ['user','group'] as const){
     assert.equal(db.prepare('SELECT count(*) FROM gateway_windows WHERE tenant_id=?').pluck().get(tenantId),0);
   });
 }
+
+test('a key revoked during preflight cannot dispatch on the default provider',async()=>{
+  const tenantId=randomUUID() as TenantId,userId=randomUUID();
+  provisionTenant(db,{tenantId,ownerUserId:userId,slug:'revoke-'+userId.slice(0,8),tenantName:'Gateway',
+    ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
+  const app=new Hono<RouteEnv>();
+  app.use('/api/v1/*',async(c,next)=>{c.set('principal',principal(userId,tenantId,randomUUID())!);await next()});
+  let dispatched=false;
+  const chat={
+    async createRun(){return {run:{id:randomUUID()},assistant:{modelId:'m',provider:'openai'},outboundText:'test'}},
+    async gate(){
+      db.prepare('DELETE FROM gateway_keys WHERE tenant_id=?').run(tenantId);
+      return {action:'allow',decisionId:'d',effectiveText:'test'};
+    },
+    async reserveBudget(){return {id:'r'}},async dispatchStarted(){},
+    async *streamProvider(){dispatched=true;yield {type:'usage',inputTokens:1,outputTokens:1,costUsd:0}},
+    async persistEvent(){},async complete(){return {content:'test'}},async fail(){},async audit(){}
+  } as unknown as ChatPipelineServices;
+  const grant={id:'revoke',tenantId,userId,models:['m'],secret:'unexpected-server-value'};
+  mountGateway(app,{db,principal,chat,forTenant,config:{grants:[grant],adminTenants:[tenantId]}});
+  const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"revoke"}'});
+  const {token}=await issued.json() as {token:string};
+  const reply=await app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+    body:JSON.stringify({model:'m',messages:[{role:'user',content:'test'}]})});
+  assert.equal(dispatched,false);
+  assert.equal(reply.status,403);
+  assert.doesNotMatch(await (await app.request('/api/v1/gateway/admin')).text(),/unexpected-server-value/);
+});

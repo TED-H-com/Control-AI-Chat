@@ -29,6 +29,9 @@ export async function* streamAuthorized(
 ):AsyncGenerator<StreamEvent>{
     const runId=prepared.run.id,messageId=prepared.assistant.id;
     signal.throwIfAborted();
+    if(tenant.gatewayAuthorized&&!tenant.gatewayAuthorized()){
+      throw Object.assign(new Error('Gateway assignment withdrawn'),{code:'GATE_BLOCKED'});
+    }
     let rawTail='',text='',index=0,lastType:'text'|'reasoning'='text',usage:UsageSummary|null=null;const protection=new StreamProtectionAccumulator<Awaited<ReturnType<typeof services.gate>>>();
     const notice=(result:Awaited<ReturnType<typeof services.gate>>,releasedCount:number):StreamEvent|null=>{
       const effective=protection.observe(result,releasedCount);return effective?{event:'gate.notice',data:{runId,direction:effective.direction??'inbound',action:effective.action,decisionId:effective.decisionId,protectedItemCount:effective.protectedItemCount,message:effective.message}}:null;

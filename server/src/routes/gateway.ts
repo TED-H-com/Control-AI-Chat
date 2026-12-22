@@ -81,7 +81,14 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     if(!key)return null;
     const grant=current(key.tenant_id).get(key.grant_id);
     const p=grant&&principal(key.user_id,key.tenant_id,key.id);
-    return grant&&p?.permissions.has('chat:use')&&owns(grant,p)?{grant,p}:null;
+    if(!grant||!p?.permissions.has('chat:use')||!owns(grant,p))return null;
+    const gatewayAuthorized=()=>{
+      if(current(key.tenant_id).get(key.grant_id)!==grant)return false;
+      if(!db.prepare('SELECT 1 FROM gateway_keys WHERE tenant_id=? AND id=? AND user_id=? AND grant_id=?')
+        .get(key.tenant_id,key.id,key.user_id,key.grant_id))return false;
+      return principal(key.user_id,key.tenant_id,key.id)?.permissions.has('chat:use')===true;
+    };
+    return {grant,p,gatewayAuthorized};
   }
   const api=new Hono<{Variables:{access:NonNullable<ReturnType<typeof authenticate>>}}>();
   api.use('*',async(c,next)=>{
@@ -145,7 +152,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     }
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
-    const tenant:TenantContext={gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const tenant:TenantContext={gatewayAuthorized:c.get('access').gatewayAuthorized,gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},

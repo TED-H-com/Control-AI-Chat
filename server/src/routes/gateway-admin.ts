@@ -64,7 +64,12 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     const row=settings.get(tenantId);
     const policy:Policy=row?JSON.parse(row.policy):{grants:config.grants.filter(g=>g.tenantId===tenantId),upstreams:[]};
     const upstreams=slots(tenantId).map(s=>policy.upstreams.find(o=>o.id===s.id&&o.provider===s.provider)??s);
-    return {revision:row?.revision??0,tenantId,grants:policy.grants,upstreams,
+    // Only the documented editable fields cross the operator/browser boundary.
+    return {revision:row?.revision??0,tenantId,
+      grants:policy.grants.map(({id,userId,models,modules,gate,monitor,blocked,strategy,upstreams})=>
+        ({id,tenantId,userId,models,modules,gate,monitor,blocked,strategy,upstreams})),
+      upstreams:upstreams.map(({id,provider,quota,priority,period,tokenLimit,costLimitMicros})=>
+        ({id,tenantId,provider,quota,priority,period,tokenLimit,costLimitMicros})),
       usage:Object.fromEntries(upstreams.map(s=>[s.id,readUsage(db,s,Date.now())])),keys:keys.all(tenantId),
       users:members.all(tenantId),models:catalog.all(tenantId)};
   }
