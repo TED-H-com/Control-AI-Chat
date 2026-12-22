@@ -9,7 +9,12 @@ import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
 import { createChatRoutes,type ChatPipelineServices } from './chat.js';
 import type { RouteEnv } from './types.js';
 
-interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[]}
+interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
+  modules?:('models'|'chat')[];
+  gate?:'enforce'|'monitor'|'off';
+  monitor?:boolean;
+  blocked?:boolean;
+}
 interface Options {
   db:Database.Database;
   chat:ChatPipelineServices;
@@ -26,7 +31,11 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
   const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
   if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
   for(const grant of config.grants){
-    if(typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
+    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models')))
+      ||(grant.monitor!==undefined&&typeof grant.monitor!=='boolean')
+      ||(grant.blocked!==undefined&&typeof grant.blocked!=='boolean')
+      ||(grant.gate!==undefined&&!['enforce','monitor','off'].includes(grant.gate))
+      ||typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
       ||!grant.tenantId||!grant.userId||!Array.isArray(grant.models)||!grant.models.length
       ||grant.models.some(m=>typeof m!=='string'||!m.trim()))throw new Error('Invalid gateway grant');
     grants.set(grant.id,{...grant,assignment:createAssignment(grant)});
@@ -41,13 +50,13 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
   app.get(path,c=>{
     const p=c.get('principal');
     const keys=db.prepare('SELECT id,grant_id AS grantId,created_at AS createdAt FROM gateway_keys WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC').all(p.tenantId,p.userId);
-    return c.json({keys,grants:[...grants.values()].filter(g=>owns(g,p)).map(({id,models})=>({id,models}))});
+    return c.json({keys,grants:[...grants.values()].filter(g=>!g.blocked&&owns(g,p)).map(({id,models})=>({id,models}))});
   });
   app.post(path,async c=>{
     const p=c.get('principal');
     const body=await c.req.json().catch(()=>null);
     const grant=grants.get(body?.grant);
-    if(!grant||!owns(grant,p))return c.json(error('Grant unavailable'),403);
+    if(!grant||grant.blocked||!owns(grant,p))return c.json(error('Grant unavailable'),403);
     const id=randomUUID(),token='gw_'+randomBytes(32).toString('base64url');
     const result=db.prepare(`INSERT INTO gateway_keys(id,tenant_id,user_id,grant_id,digest,created_at)
       SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM gateway_keys WHERE tenant_id=? AND user_id=?)<20`)
@@ -82,16 +91,25 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     const p=grant&&principal(key.user_id,key.tenant_id,key.id);
     return grant&&p?.permissions.has('chat:use')&&owns(grant,p)?{grant,p}:null;
   }
-  app.get(base+'/models',c=>{
-    const access=authenticate(c.req.header('Authorization'));
-    if(!access)return c.json(error('Invalid key'),401);
-    return c.json({object:'list',data:access.grant.models.map(id=>({id,object:'model'}))},200,{'Cache-Control':'no-store'});
-  });
-  app.post(base+'/chat/completions',async c=>{
+  const api=new Hono<{Variables:{access:NonNullable<ReturnType<typeof authenticate>>}}>();
+  api.use('*',async(c,next)=>{
     c.header('Cache-Control','no-store');
     const access=authenticate(c.req.header('Authorization'));
     if(!access)return c.json(error('Invalid key'),401);
     const {grant,p}=access;
+    const module=c.req.path===base+'/models'?'models':'chat';
+    if(grant.blocked||(grant.modules&&!grant.modules.includes(module))){
+      c.res=c.json(error('Access denied'),403);
+    }else{
+      c.set('access',access);
+      await next();
+    }
+    if(grant.monitor!==false)console.info(JSON.stringify({event:'gateway.request',tenant:p.tenantId,
+      key:p.sessionId,grant:grant.id,module,status:c.res.status}));
+  });
+  api.get('/models',c=>c.json({object:'list',data:c.get('access').grant.models.map(id=>({id,object:'model'}))}));
+  api.post('/chat/completions',async c=>{
+    const {grant,p}=c.get('access');
     const body=await c.req.json().catch(()=>null);
     if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length!==1
       ||body.messages[0]?.role!=='user'||typeof body.messages[0].content!=='string'
@@ -101,7 +119,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
-    const tenant:TenantContext={pool,principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const tenant:TenantContext={pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
       body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages[0].content,clientRequestId:requestId})
@@ -124,4 +142,5 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     }
     return frames.some(f=>f.includes('\nevent: gate.notice\n'))?c.json(error('Policy intervention required'),403):c.json(error('Chat failed'),502);
   });
+  app.route(base,api);
 }

@@ -725,7 +725,16 @@ export class GovernedChatApplication implements ChatPipelineServices {
       projectId:state.projectId,providerId:state.model.provider_key,modelId:state.model.id,locale:'en',nowMs:this.#now(),parts,
       policySnapshot,abortSignal:signal,confirmedWarningToken,metadata:{runId:state.run.id,direction}};
   }
-  #policy(tenant:TenantContext,groups:readonly string[],modelId:string,pass:'preflight'|'postflight',direction:'outbound'|'inbound'|'file'):ResolvedPolicySnapshot{const tenantId=tenant.principal.tenantId,rows=tenant.db.all(this.#q.policies,tenant.principal.userId,JSON.stringify(groups),modelId,direction);const rules=rows.map((x,i)=>({id:x.id,revision:x.revision,name:x.name,detectorKind:x.detector_kind,action:x.action,passMask:x.pass_mask,priority:x.priority,scopeType:x.scope_type,scopeId:x.scope_id,config:JSON.parse(x.config_json) as Record<string,unknown>,failureMode:x.failure_mode,sourceOrder:i}));return resolvePolicy({tenantId,modelId,subject:{tenantId,userId:tenant.principal.userId,groupIds:groups,roles:tenant.principal.roles},pass,policyVersion:1,rules,nowMs:this.#now()});}
+  #policy(tenant:TenantContext,groups:readonly string[],modelId:string,pass:'preflight'|'postflight',direction:'outbound'|'inbound'|'file'):ResolvedPolicySnapshot{const tenantId=tenant.principal.tenantId,rows=tenant.db.all(this.#q.policies,tenant.principal.userId,JSON.stringify(groups),modelId,direction);const mode=tenant.gatewayGate;
+    const rules=rows.flatMap((x,i)=>{
+      const managed=false;
+      if(!managed&&mode==='off')return [];
+      // Program calls cannot confirm a browser warning or resume an approval on a different credential.
+      const action:GateAction=!managed&&mode==='monitor'&&x.action!=='allow'?'flag'
+        :mode&&(x.action==='warn'||x.action==='require_approval')?'block':x.action;
+      return [{id:x.id,revision:x.revision,name:x.name,detectorKind:x.detector_kind,action,passMask:x.pass_mask,priority:x.priority,scopeType:x.scope_type,scopeId:x.scope_id,config:JSON.parse(x.config_json) as Record<string,unknown>,failureMode:x.failure_mode,sourceOrder:i}];
+    });
+    return resolvePolicy({tenantId,modelId,subject:{tenantId,userId:tenant.principal.userId,groupIds:groups,roles:tenant.principal.roles},pass,policyVersion:1,rules,nowMs:this.#now()});}
   #preflightPolicies(tenant:TenantContext,state:RunState):{outbound:ResolvedPolicySnapshot;file:ResolvedPolicySnapshot;fingerprint:string}{
     // Follow-up: auto/multi-model routing may change the dispatched model after this outbound snapshot.
     const groups=this.#groups(tenant),outbound=this.#policy(tenant,groups,state.model.id,'preflight','outbound'),file=this.#policy(tenant,groups,state.model.id,'preflight','file');

@@ -81,5 +81,37 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   assert.deepEqual(rest.map(r=>r.status).sort(),[200,429]);
   assert.deepEqual(seen,['Bearer test-fixture-FIRST','Bearer test-fixture-SECOND']);
   assert.ok(!(await (await app.request('/api/v1/gateway/keys')).text()).includes('FIRST'));
+  const logs:string[]=[];
+  t.mock.method(console,'info',(record:unknown)=>{logs.push(String(record))});
+  const policyId=randomUUID(),detectorId=randomUUID(),now=Date.now();
+  db.prepare("INSERT INTO policies(id,tenant_id,name,created_at,updated_at) VALUES(?,?,'Gateway policy',?,?)").run(policyId,tenantId,now,now);
+  db.prepare("INSERT INTO detector_definitions(id,tenant_id,key,kind,config_json,config_sha256,created_at,updated_at) VALUES(?,?,?,'keyword','{}',?,?,?)")
+    .run(detectorId,tenantId,'gateway-'+detectorId,'b'.repeat(64),now,now);
+  db.prepare(`INSERT INTO policy_rules(id,tenant_id,policy_id,detector_id,scope_type,scope_id,direction,action,severity,config_json,enabled,priority,created_at,updated_at)
+    VALUES(?,?,?,?,'tenant',NULL,'outbound','block','high',?,1,900,?,?)`)
+    .run(randomUUID(),tenantId,policyId,detectorId,JSON.stringify({terms:['restricted']}),now,now);
+  const controlled=new Hono<RouteEnv>();
+  controlled.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
+  const common={tenantId,userId,models:[model],upstreams:['OTHER'],strategy:'random' as const};
+  mountGateway(controlled,{db,principal,chat:services.chat,forTenant,config:{upstreams,grants:[
+    {...common,id:'deny',blocked:true},{...common,id:'list',modules:['models']},
+    {...common,id:'strict',modules:['chat'],monitor:true},{...common,id:'observe',gate:'monitor',monitor:false}
+  ]}});
+  async function request(grant:string){
+    const key=await controlled.request('/api/v1/gateway/keys',{method:'POST',body:JSON.stringify({grant})});
+    if(key.status!==201)return key.status;
+    const {token}=await key.json() as {token:string};
+    return (await controlled.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+      body:JSON.stringify({model,messages:[{role:'user',content:'restricted'}]})})).status;
+  }
+  assert.equal(await request('deny'),403);
+  assert.equal(await request('list'),403);
+  assert.equal(await request('strict'),403);
+  assert.equal(seen.length,2);
+  assert.equal(await request('observe'),200);
+  assert.equal(seen.length,3);
+  const events=logs.filter(line=>line.includes('gateway.request'));
+  assert.ok(events.some(line=>line.includes('strict')));
+  assert.ok(!events.some(line=>/observe|restricted|gw_|test-fixture/.test(line)));
   for(const {id} of upstreams)delete process.env['AI_GATEWAY_KEY_'+id];
 });
