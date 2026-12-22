@@ -75,6 +75,15 @@ try{
   assert.deepEqual(await queue(),[]);
   const token=messages[0].text.match(/#([\w-]{43})/)[1];
   const consume=()=>api('auth/password/reset',{token,password});
+  const invitedId=db.prepare('SELECT id FROM users WHERE email=?').pluck().get(email);
+  const switchRole=role=>db.prepare('UPDATE user_roles SET role_id=(SELECT id FROM roles WHERE key=?) WHERE user_id=?').run(role,invitedId);
+  switchRole('admin');
+  assert.ok((await consume()).status>=400,'community invitations cannot grant elevated roles');
+  switchRole('member');
+  assert.equal(db.prepare('SELECT status FROM users WHERE id=?').pluck().get(invitedId),'invited');
+  db.prepare('UPDATE community_registrations SET sent_at=NULL WHERE invited_user_id=?').run(invitedId);
+  assert.ok((await consume()).status>=400,'undelivered setup link');
+  db.prepare('UPDATE community_registrations SET sent_at=? WHERE invited_user_id=?').run(Date.now(),invitedId);
   const activation=await consume();
   assert.equal(activation.status,200);
   const member=session(await api('auth/login',{email,password,tenantSlug:'community'}));

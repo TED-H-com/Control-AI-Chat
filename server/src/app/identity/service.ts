@@ -1,4 +1,4 @@
-import {communityRegistration} from './registration.js';
+import {communityRegistration,registrationTarget} from './registration.js';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { RouteRequest, RouteResult } from '../../routes/types.js';
@@ -93,7 +93,17 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
    const link=findUsableCredentialLink(db,token,at);if(!link)throw expiredLink();
    const passwordHash=await hashPassword(text(input.password,'password'));
    const completed=db.transaction(()=>{
-    const result=consumeCredentialLinkInTransaction(db,link,passwordHash,at);if(!result)return null;
+    const redeemedAt=clock();
+    if(link.purpose==='setup'){
+      const application=db.prepare<[string,number,string,string],{valid:number}>(`SELECT a.decision='approve' AND a.sent_at IS NOT NULL
+        AND a.activation_digest=? AND a.delivery_until>? AND u.email=a.email AND u.password_hash IS NULL
+        AND (SELECT group_concat(r.key) FROM user_roles ur JOIN roles r ON r.id=ur.role_id AND r.tenant_id=ur.tenant_id
+          WHERE ur.tenant_id=u.tenant_id AND ur.user_id=u.id)='member' AS valid
+        FROM community_registrations a JOIN users u ON u.id=a.invited_user_id AND u.tenant_id=a.tenant_id
+        WHERE a.tenant_id=? AND a.invited_user_id=?`).get(link.token_sha256,redeemedAt,link.tenant_id,link.user_id);
+      if(application&&(!application.valid||registrationTarget(db)!==link.tenant_id))return null;
+    }
+    const result=consumeCredentialLinkInTransaction(db,link,passwordHash,redeemedAt);if(!result)return null;
     httpAudit(request,link.tenant_id,link.purpose==='setup'?'auth.password_setup_completed':'auth.password_reset_completed',link.user_id,link.user_id,{purpose:link.purpose,sessionsRevoked:result.sessionsRevoked});
     return result;
    }).immediate();
