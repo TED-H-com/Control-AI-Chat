@@ -1,5 +1,5 @@
 import {spawnSync} from 'node:child_process';
-// Run from server after building. Only the SMTP transport is replaced.
+// Run after building. Mail and upstream model responses stay in process.
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
@@ -29,6 +29,25 @@ const {hashPassword}=await import('../dist/lib/identity/password.js');
 const password=randomBytes(24).toString('base64url'),email='applicant@example.org',ownerEmail='owner@example.org';
 provisionTenant(db,{tenantId:randomUUID(),ownerUserId:randomUUID(),slug:'community',ownerEmail,ownerDisplayName:'Operator',
   passwordHash:await hashPassword(password),tenantName:'Community',now:Date.now()});
+const tenantId=db.prepare("SELECT id FROM tenants WHERE slug='community'").pluck().get();
+const model=db.prepare("SELECT id FROM model_catalog WHERE tenant_id=? AND enabled=1 AND provider_key='openai' LIMIT 1").pluck().get(tenantId);
+const {deriveProviderCredentialKey,setTenantProviderCredential}=await import('../dist/lib/providers/tenant-registry.js');
+const {config}=await import('../dist/config.js');
+const keyVersion=config.providerCredentialKeyVersion;
+setTenantProviderCredential(db,{tenantId,provider:'openai',secret:'fixture-default',keyVersion,
+  key:deriveProviderCredentialKey(config.providerCredentialKey,keyVersion)});
+process.env.AI_GATEWAY_KEY_TEST='fixture-community-model';
+process.env.AI_GATEWAY_CONFIG=JSON.stringify({adminTenants:[tenantId],grants:[],
+  upstreams:[{id:'TEST',tenantId,provider:'openai',quota:2,period:'day',priority:1}]});
+const network=globalThis.fetch;
+let dispatched=0;
+globalThis.fetch=async(url,init)=>{
+  if(new URL(url).origin===origin)return network(url,init);
+  assert.equal(new Headers(init.headers).get('authorization'),'Bearer fixture-community-model');
+  assert.match(init.body,/orchard/);
+  dispatched++;
+  return new Response('data: {"type":"response.output_text.delta","output_index":0,"delta":"Bloom"}\n\ndata: {"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":8,"output_tokens":6}}}\n\n',{headers:{'Content-Type':'text/event-stream'}});
+};
 await import('../dist/index.js');
 const api=(path,body,cookie,key=randomUUID())=>fetch(origin+'/api/v1/'+path,{
   headers:{Origin:origin,'Content-Type':'application/json','Idempotency-Key':key,...(cookie?{Cookie:cookie}:{})},
@@ -53,6 +72,10 @@ try{
   assert.equal(report.mailConfigured,false);
   assert.equal(report.reviewers,1);
   assert.equal(report.pending,1);
+  assert.ok(report.configuredApiProviders>=1);
+  const ready=spawnSync(process.execPath,['dist/scripts/community-check.js'],{encoding:'utf8'});
+  assert.equal(ready.status,0,ready.stderr||ready.stdout);
+  assert.doesNotMatch(ready.stdout,/fixture-default|fixture-community-model/);
   assert.ok(!probe.stdout.includes(email));
   const path='admin/registrations/'+pending[0].id+'/decision';
   const decide=()=>api(path,{decision:'approve',role:'owner'},owner);
@@ -95,6 +118,29 @@ try{
   assert.deepEqual(role,['member']);
   assert.equal(db.prepare('SELECT count(*) FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE u.email=?').pluck().get(email),1);
   assert.equal((await api('auth/login',{email,password,tenantSlug:'community'})).status,200);
+  const admin=origin+'/api/v1/gateway/admin';
+  const adminHeaders={Cookie:owner,Origin:origin,'Content-Type':'application/json'};
+  const grant={id:'community-member',tenantId,userId:invitedId,models:[model],upstreams:['TEST'],gate:'enforce',modules:['models','chat']};
+  const issue=()=>api('gateway/keys',{grant:grant.id},member);
+  assert.ok((await issue()).status>=400,'approval alone does not issue program access');
+  const settings=await (await fetch(admin,{headers:adminHeaders})).json();
+  assert.equal((await fetch(admin,{method:'PUT',headers:adminHeaders,
+    body:JSON.stringify({revision:settings.revision,grants:[grant],upstreams:settings.upstreams})})).status,200);
+  const issued=await issue();
+  assert.equal(issued.status,201);
+  const key=await issued.json();
+  assert.doesNotMatch(JSON.stringify(key),/fixture-community-model/);
+  const send=()=>fetch(origin+'/api/gateway/v1/chat/completions',{method:'POST',
+    headers:{Authorization:'Bearer '+key.token,'Content-Type':'application/json'},
+    body:JSON.stringify({model,stream:true,messages:[{role:'user',content:'What grows in an orchard?'}]})});
+  const answer=await send(),events=await answer.text();
+  assert.equal(answer.status,200,events);
+  assert.match(events,/"content":"Bloom"/);
+  assert.match(events,/data: \[DONE\]/);
+  assert.doesNotMatch(events,/fixture-community-model/);
+  assert.equal((await fetch(admin+'/keys/'+key.id,{method:'DELETE',headers:adminHeaders})).status,204);
+  assert.equal((await send()).status,401);
+  assert.equal(dispatched,1);
   const edit=async(id,body)=>{
     const version=db.prepare('SELECT updated_at FROM users WHERE id=?').pluck().get(id);
     return fetch(origin+'/api/v1/admin/users/'+id,{method:body?'PATCH':'DELETE',
@@ -109,6 +155,6 @@ try{
   assert.equal((await edit(second,{status:'active'})).status,422);
   assert.equal((await edit(second)).status,204);
   assert.ok((await api('auth/password/reset',{token:secondToken,password})).status>=400);
-  console.log('PASS application, approval, SMTP retry, activation, login, permissions and model access');
+  console.log('PASS application, approval, SMTP retry, activation, login, scoped SSE response and key revocation');
 }catch(error){console.error(error);process.exit(1)}
 finally{process.kill(process.pid,'SIGTERM')}
