@@ -231,12 +231,21 @@ test('an unconfirmed warning expires to one durable terminal run across timer an
   assert.equal(f.database.prepare("SELECT COUNT(*) FROM audit_events WHERE tenant_id=? AND action='gate.warning_declined'").pluck().get(f.primary.tenantId),1);assert.equal(f.providerCalls(),0);f.database.close();
 });
 
-test('warning expiry audit failures use bounded exponential retry instead of a zero-delay loop',async()=>{
+test('warning expiry audit failures use bounded exponential retry instead of a zero-delay loop',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
   const errors:string[]=[],f=fixture({waitingRunTtlMs:5,warningSweepRetryBaseMs:10,warningSweepRetryMaxMs:20,logger:{error(...values:unknown[]){errors.push(values.map(String).join(' '));}}});f.setOutboundAction('warn');
   const prepared=await f.service.createRun(f.primary.context,{content:'Confirm this send',modelId:f.primary.modelId,clientRequestId:randomUUID()},'create',claim());const warned=await f.service.gate(f.primary.context,{direction:'outbound',text:prepared.outboundText,runId:prepared.run.id},new AbortController().signal);assert.ok(warned.confirmationToken);await f.service.persistEvent(f.primary.context,prepared.run.id,1,{event:'run.status',data:{runId:prepared.run.id,status:'awaiting_confirmation'}});
-  f.database.exec("CREATE TRIGGER fail_warning_expiry_audit BEFORE INSERT ON audit_events WHEN NEW.action='gate.warning_declined' BEGIN SELECT RAISE(ABORT,'warning audit unavailable'); END");f.clock.now+=6;await new Promise(resolve=>setTimeout(resolve,58));
+  f.database.exec("CREATE TRIGGER fail_warning_expiry_audit BEFORE INSERT ON audit_events WHEN NEW.action='gate.warning_declined' BEGIN SELECT RAISE(ABORT,'warning audit unavailable'); END");f.clock.now+=6;t.mock.timers.tick(5);
+  assert.equal(errors.length,1);
+  for(const delay of [10,20,20]){
+    const before:number=errors.length;
+    t.mock.timers.tick(delay-1);
+    assert.equal(errors.length,before);
+    t.mock.timers.tick(1);
+    assert.equal(errors.length,before+1);
+  }
   assert.ok(errors.length>=2&&errors.length<=5,`expected bounded retries, saw ${errors.length}`);assert.equal(f.database.prepare('SELECT status FROM gate_decisions WHERE id=?').pluck().get(warned.decisionId),'awaiting_confirmation','failed audit must roll back expiry state');
-  f.database.exec('DROP TRIGGER fail_warning_expiry_audit');await new Promise(resolve=>setTimeout(resolve,35));assert.equal(f.database.prepare('SELECT status FROM gate_decisions WHERE id=?').pluck().get(warned.decisionId),'denied');assert.equal(f.database.prepare("SELECT COUNT(*) FROM audit_events WHERE tenant_id=? AND action='gate.warning_declined'").pluck().get(f.primary.tenantId),1);f.service.stop();f.database.close();
+  f.database.exec('DROP TRIGGER fail_warning_expiry_audit');t.mock.timers.tick(20);assert.equal(f.database.prepare('SELECT status FROM gate_decisions WHERE id=?').pluck().get(warned.decisionId),'denied');assert.equal(f.database.prepare("SELECT COUNT(*) FROM audit_events WHERE tenant_id=? AND action='gate.warning_declined'").pluck().get(f.primary.tenantId),1);f.service.stop();f.database.close();
 });
 
 test('an existing conversation project change cannot be silently relinked during preflight persistence',async()=>{
