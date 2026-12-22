@@ -186,6 +186,13 @@ try{
   assert.equal((await edit(second,{status:'active'})).status,422);
   assert.equal((await edit(second)).status,204);
   assert.ok((await api('auth/password/reset',{token:secondToken,password})).status>=400);
+  const persisted=spawnSync(process.execPath,['dist/scripts/community-check.js'],{encoding:'utf8'});
+  assert.equal(persisted.status,0,persisted.stderr);
+  const live=JSON.parse(persisted.stdout);
+  assert.equal(live.enabled,true);
+  assert.equal(live.pending,0);
+  assert.equal(live.reviewers,1);
+  assert.ok(live.configuredApiProviders>=1);
   console.log('PASS application, approval, SMTP retry, activation, login, scoped SSE response and key revocation');
 }catch(error){console.error(error);process.exit(1)}
 finally{process.kill(process.pid,'SIGTERM')}
