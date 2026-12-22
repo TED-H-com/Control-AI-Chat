@@ -224,3 +224,14 @@ test('an override that cannot be audited is not granted',async()=>{
   assert.equal(h.decision().status,'awaiting_confirmation','the claim must roll back with the audit append');
   h.database.close();
 });
+
+test('administrator-only warnings reject a member before claiming a run or spending a token',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  const deps={...h.deps,adminOnly:true};
+  const result=await beginWarningConfirmation(deps,h.tenant,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[403,'role_unauthorized']);
+  assert.equal(h.calls.includes('authorize'),false);
+  const admin:TenantContext={...h.tenant,principal:{...h.tenant.principal,roles:['admin']}};
+  assert.equal((await beginWarningConfirmation(deps,admin,h.token)).ok,true);
+});

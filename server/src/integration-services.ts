@@ -276,5 +276,7 @@ approvalReleaseWorker.start();
 if(config.nodeEnv==='production'&&chat.constructor.name!=='GovernedChatApplication')throw new Error('Refusing to boot production with prototype chat services');
 // Resolve through the same chat policy path that minted the token. This makes any security-relevant
 // effective-rule change invalidate a pending warning before the run can resume.
-const confirmations:ConfirmRunDependencies={database:db,chat,audit,warningSecret,policyFingerprint:tenant=>chat.policyFingerprint(tenant)};
+const confirmationPolicy=process.env.WARNING_CONFIRMATION_ADMIN_ONLY??'false';
+if(!['true','false'].includes(confirmationPolicy))throw new Error('WARNING_CONFIRMATION_ADMIN_ONLY must be true or false');
+const confirmations:ConfirmRunDependencies={adminOnly:confirmationPolicy==='true',database:db,chat,audit,warningSecret,policyFingerprint:tenant=>chat.policyFingerprint(tenant)};
 export const services:ApiRouteServices={execute,chat,confirmations};

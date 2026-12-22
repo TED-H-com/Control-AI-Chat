@@ -49,3 +49,12 @@ test('credential rotation is versioned and atomic per workspace',()=>{
   const before=row.credential_ciphertext;assert.throws(()=>rewrapTenantProviderCredentials(database,{tenantId:tenant,keyring:{currentVersion:3,keys:new Map([[3,key]])}}),/version 2 is unavailable/);
   assert.deepEqual(database.prepare('SELECT credential_ciphertext,key_version FROM provider_config WHERE tenant_id=?').get(tenant),{credential_ciphertext:before,key_version:2});database.close();
 });
+
+test('the registry rejects a changed credential envelope',()=>{
+  const scope={tenantId:'tenant-c',provider:'openai' as const,key};
+  const ciphertext=sealProviderCredential({...scope,secret:'test-provider-secret'});
+  assert.equal(openProviderCredential({...scope,ciphertext}),'test-provider-secret');
+  const index=Math.floor(ciphertext.length/2);
+  const changed=ciphertext.slice(0,index)+(ciphertext[index]==='A'?'B':'A')+ciphertext.slice(index+1);
+  assert.throws(()=>openProviderCredential({...scope,ciphertext:changed}));
+});

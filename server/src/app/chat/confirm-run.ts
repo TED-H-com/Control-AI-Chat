@@ -33,10 +33,11 @@ export interface ConfirmRunDependencies {
   /** Must return the fingerprint of the policy snapshot the gate would resolve *now*, from the same
    *  source that minted the token — a fingerprint computed any other way rejects every confirmation. */
   readonly policyFingerprint:(tenant:TenantContext)=>string;
+  readonly adminOnly?:boolean;
   readonly now?:()=>number;
 }
 
-export type ConfirmationRefusal=WarningRejection|'run_expired';
+export type ConfirmationRefusal=WarningRejection|'run_expired'|'role_unauthorized';
 export interface RefusedConfirmation { readonly ok:false; readonly reason:ConfirmationRefusal; readonly status:400|403|404|409; readonly code:ErrorCode; readonly message:string }
 export type ConfirmationOutcome={readonly ok:true;readonly prepared:PreparedRun;readonly confirmation:WarningConfirmation}|RefusedConfirmation;
 
@@ -48,6 +49,7 @@ const REFUSALS:Readonly<Record<ConfirmationRefusal,{status:400|403|404|409;code:
   policy_changed:{status:409,code:'CONFLICT',message:'Policy changed after the warning. Send the message again'},
   unknown_decision:{status:404,code:'RESOURCE_NOT_FOUND',message:'The policy decision was not found'},
   already_confirmed:{status:409,code:'CONFLICT',message:'This confirmation was already used'},
+  role_unauthorized:{status:403,code:'FORBIDDEN',message:'Warning confirmation is unavailable for this role'},
   run_expired:{status:409,code:'CONFLICT',message:'The warned message is no longer waiting to be sent. Send it again'},
 };
 /**
@@ -56,6 +58,10 @@ const REFUSALS:Readonly<Record<ConfirmationRefusal,{status:400|403|404|409;code:
  * can no longer act on does not leave a spent token and an audit trail that reads like a send.
  */
 export async function beginWarningConfirmation(deps:ConfirmRunDependencies,tenant:TenantContext,token:string):Promise<ConfirmationOutcome> {
+  const {permissions,roles}=tenant.principal;
+  if(!permissions.has('chat:use')||!roles.length||(deps.adminOnly&&!roles.some(role=>role==='owner'||role==='admin'))){
+    return {ok:false,...REFUSALS.role_unauthorized,reason:'role_unauthorized'};
+  }
   const now=(deps.now??Date.now)(),fingerprint=deps.policyFingerprint(tenant);
   const verified=verifyWarningToken(token,{secret:deps.warningSecret,userId:tenant.principal.userId,policyFingerprint:fingerprint,nowMs:now});
   if (!verified.ok) return {ok:false,...REFUSALS[verified.reason],reason:verified.reason};
