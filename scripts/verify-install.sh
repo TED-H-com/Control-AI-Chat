@@ -251,8 +251,26 @@ login_code=$(printf '%s' "$login_payload" | curl "${curl_tls[@]}" -sS --max-time
   -o "$login_body" -w '%{http_code}' "$base/api/v1/auth/login" || true)
 unset admin_password login_payload
 [ "$login_code" = 200 ] || die "administrator login failed with HTTP $login_code"
-VERIFY_ADMIN_EMAIL=$admin_email docker compose exec -T -e VERIFY_ADMIN_EMAIL app node -e '
-let input="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end",()=>{const body=JSON.parse(input);if(body.user?.email!==process.env.VERIFY_ADMIN_EMAIL||body.mfaRequired!==false)process.exit(1)});' < "$login_body" || die 'login response did not identify the expected administrator without an MFA challenge'
+login_state=$(VERIFY_ADMIN_EMAIL=$admin_email docker compose exec -T -e VERIFY_ADMIN_EMAIL app node -e '
+let input="";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data",chunk=>input+=chunk);
+process.stdin.on("end",()=>{
+  let body;
+  try { body=JSON.parse(input); } catch { process.exit(1); }
+  if(body?.user?.email!==process.env.VERIFY_ADMIN_EMAIL)process.exit(1);
+  if(body.mfaRequired===false)process.stdout.write("password-login");
+  else if(body.mfaRequired===true&&typeof body.mfaTicket==="string"&&body.mfaTicket.length>0)
+    process.stdout.write("mfa-required");
+  else process.exit(1);
+});' < "$login_body") || die 'login response did not identify the expected administrator'
+case "$login_state" in
+  password-login) ;;
+  mfa-required)
+    die 'administrator MFA required; authenticated checks remain unverified. Complete the owner-led browser checks in docs/DEPLOY.md.'
+    ;;
+  *) die 'administrator login returned an unexpected verification state' ;;
+esac
 pass 'administrator login succeeds'
 
 me_code=$(curl "${curl_tls[@]}" -sS --max-time 20 -b "$cookie_jar" -o "$me_body" -w '%{http_code}' "$base/api/v1/auth/me" || true)
