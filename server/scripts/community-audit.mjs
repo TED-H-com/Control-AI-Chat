@@ -56,11 +56,23 @@ try{
   await page.goto(base+'/login?register=community');
   await apply('decline@mail.example');
   assert.equal(mail.length,0);
+  const {tenant_id,requested_at}=db.prepare('SELECT tenant_id,requested_at FROM community_registrations ORDER BY requested_at LIMIT 1').get();
+  const seed=db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,network_digest,requested_at)
+    VALUES(?,?,?,'Older','en','earlier',?)`);
+  db.transaction(()=>{
+    for(let i=0;i<100;i++)seed.run(crypto.randomUUID(),tenant_id,'older'+i+'@mail.example',requested_at-1);
+  })();
   await admin.goto(base+'/login?returnTo=/admin/users');
   await admin.locator('input[type=email]').fill(owner);
   await admin.locator('input[type=password]').fill(ownerPassword);
   await admin.locator('input[type=password]').press('Enter');
   const item=address=>admin.locator('.ui-registration').filter({hasText:address});
+  const next=admin.getByRole('button',{name:'Next applications',exact:true});
+  await next.click();
+  await item(email).waitFor();
+  await admin.getByRole('button',{name:'Previous applications',exact:true}).click();
+  await item(email).waitFor({state:'detached'});
+  await next.click();
   await item('decline@mail.example').locator('[value=reject]').click();
   await item('decline@mail.example').waitFor({state:'detached'});
   assert.equal(mail.length,0);
