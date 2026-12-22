@@ -79,10 +79,18 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const app=new Hono<RouteEnv>();
   const owner=principal(userId,tenantId,randomUUID())!;
   app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
+  process.env.AI_GATEWAY_KEY_TOOL='test-tool-credential';
   const seen:string[]=[],payloads:string[]=[];
   t.mock.method(globalThis,'fetch',async(_input:unknown,init:RequestInit)=>{
     payloads.push(String(init.body));
     seen.push(new Headers(init.headers).get('authorization')!);
+    if(JSON.parse(String(init.body)).tools?.length&&!String(init.body).includes('Sunny')){
+      return new Response([
+        {type:'response.output_item.added',output_index:0,item:{type:'function_call',name:'weather',call_id:'call_abc'}},
+        {type:'response.function_call_arguments.delta',output_index:0,delta:'{"city":"Taipei"}'},
+        {type:'response.completed',response:{usage:{input_tokens:9,output_tokens:8}}}
+      ].map(event=>'data: '+JSON.stringify(event)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
+    }
     return new Response('data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}\n\ndata: {"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":8,"output_tokens":6}}}\n\n',
       {headers:{'Content-Type':'text/event-stream'}});
   });
@@ -135,5 +143,27 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const events=logs.filter(line=>line.includes('gateway.request'));
   assert.ok(events.some(line=>line.includes('strict')));
   assert.ok(!events.some(line=>/observe|restricted|gw_|test-fixture/.test(line)));
+  const toolApp=new Hono<RouteEnv>();
+  toolApp.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
+  mountGateway(toolApp,{db,principal,chat:services.chat,forTenant,config:{
+    upstreams:[{id:'TOOL',provider:'openai',tenantId,quota:4,priority:1}],
+    grants:[{id:'fn',tenantId,userId,models:[model],upstreams:['TOOL'],modules:['chat','tools']}]}});
+  const issueFn=await toolApp.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"fn"}'});
+  const fnToken=(await issueFn.json() as {token:string}).token;
+  const ask=(messages:unknown[],stream=false)=>toolApp.request('/api/gateway/v1/chat/completions',{method:'POST',
+    headers:{Authorization:'Bearer '+fnToken},body:JSON.stringify({model,messages,stream,
+      tools:[{type:'function',function:{name:'weather',parameters:{type:'object'}}}]})});
+  const question={role:'user',content:'Weather?'};
+  const fnResponse=await ask([question]);
+  assert.equal(fnResponse.status,200);
+  const message=(await fnResponse.json() as any).choices[0].message;
+  assert.equal(message.tool_calls[0].function.name,'weather');
+  assert.equal(message.tool_calls[0].function.arguments,'{"city":"Taipei"}');
+  const reply=await ask([question,message,{role:'tool',tool_call_id:'call_abc',content:'Sunny'}]);
+  assert.equal(reply.status,200);
+  assert.match(payloads.at(-1)!,/Sunny/);
+  const streamed=await ask([question],true);
+  assert.match(await streamed.text(),/"finish_reason":"tool_calls"/);
+  delete process.env.AI_GATEWAY_KEY_TOOL;
   for(const {id} of upstreams)delete process.env['AI_GATEWAY_KEY_'+id];
 });

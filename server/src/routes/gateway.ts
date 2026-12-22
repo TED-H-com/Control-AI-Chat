@@ -1,3 +1,4 @@
+import { GatewayTools,toolHistory } from './gateway-tools.js';
 import { createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
 import { createHash,randomBytes,randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
@@ -13,7 +14,7 @@ import { routeDefinitions } from './catalog.js';
 import type { RouteEnv,RouteServices } from './types.js';
 
 interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
-  modules?:('models'|'chat'|'files')[];
+  modules?:('models'|'chat'|'files'|'tools')[];
   gate?:'enforce'|'monitor'|'off';
   monitor?:boolean;
   blocked?:boolean;
@@ -35,7 +36,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
   const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
   if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
   for(const grant of config.grants){
-    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files')))
+    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files'&&m!=='tools')))
       ||(grant.monitor!==undefined&&typeof grant.monitor!=='boolean')
       ||(grant.blocked!==undefined&&typeof grant.blocked!=='boolean')
       ||(grant.gate!==undefined&&!['enforce','monitor','off'].includes(grant.gate))
@@ -130,8 +131,8 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
   api.post('/chat/completions',async c=>{
     const {grant,p}=c.get('access');
     const body=await c.req.json().catch(()=>null);
-    if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128||body.messages.at(-1)?.role!=='user'
-      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream','fileIds'].includes(k))){
+    if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128
+      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream','fileIds','tools','tool_choice'].includes(k))){
       return c.json(error('Expected a model and up to 128 text messages ending with a user message'),400);
     }
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
@@ -139,7 +140,18 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
       if(!grant.modules?.includes('files')||!p.permissions.has('file:read'))return c.json(error('Attachments unavailable'),403);
       if(!Array.isArray(body.fileIds)||body.fileIds.length>10||body.fileIds.some((id:unknown)=>typeof id!=='string'||!id))return c.json(error('Invalid file IDs'),400);
     }
+    let tools:GatewayTools|undefined;
+    if(body.tools!==undefined||body.tool_choice!==undefined||body.messages.some((m:{role?:string})=>m?.role==='tool')){
+      if(!grant.modules?.includes('tools'))return c.json(error('Tools unavailable'),403);
+      try{
+        if(!['none','auto'].includes(body.tool_choice??'auto'))throw new Error();
+        if(body.tools!==undefined&&body.tool_choice!=='none')tools=new GatewayTools(body.tools);
+        body.messages=toolHistory(body.messages);
+      }catch{return c.json(error('Invalid tool definition or result'),400)}
+    }
+    if(body.messages.at(-1)?.role!=='user')return c.json(error('Expected a user message or tool result'),400);
     const gatewayHistory:ChatMessage[]=[];
+    if(tools)gatewayHistory.push({role:'system',content:[{type:'text',text:tools.schema}]});
     let characters=0;
     for(const [i,message] of body.messages.entries()){
       if(!message||typeof message.content!=='string'||!message.content.trim()
@@ -151,7 +163,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     }
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
-    const tenant:TenantContext={gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const tenant:TenantContext={gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
@@ -198,11 +210,14 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
             if(!cancelled)controller.enqueue(encoder.encode('data: '+(value==='[DONE]'?value:JSON.stringify(value))+'\n\n'));
           };
           const chunk=(delta:unknown,done?:Completed)=>send({...meta,object:'chat.completion.chunk',
-            choices:[{index:0,delta,finish_reason:done?'stop':null}],...(done?{usage:usage(done)}:{})});
+            choices:[{index:0,delta,finish_reason:done?(tools?.calls.size?'tool_calls':'stop'):null}],...(done?{usage:usage(done)}:{})});
           try{
             chunk({role:'assistant'});
             const result=await consume(delta=>chunk(delta));
-            if(result)chunk({},result);
+            if(result){
+              if(tools?.calls.size)chunk({tool_calls:[...tools.calls.values()].map((call,index)=>({...call,index}))});
+              chunk({},result);
+            }
             else send(failure());
           }catch{send(error('Chat failed'))}
           finally{
@@ -216,8 +231,8 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     try{
       const result=await consume();
       if(!result)return c.json(failure(),pool?.exhausted?429:denied?403:502);
-      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:'stop',
-        message:{role:'assistant',content:result.message.content}}],usage:usage(result)});
+      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:tools?.calls.size?'tool_calls':'stop',
+        message:{role:'assistant',content:result.message.content,...(tools?.calls.size?{tool_calls:[...tools.calls.values()]}:{})}}],usage:usage(result)});
     }finally{reader.releaseLock()}
   });
   app.route(base,api);

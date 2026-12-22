@@ -482,7 +482,8 @@ export class GovernedChatApplication implements ChatPipelineServices {
       finally{signal.removeEventListener('abort',relay);this.#aborters.delete(state.run.id);}
     }
     // Rebuild the final user part from the verdict. This is also used for retries/fallbacks by callers.
-    const messages=state.providerMessages;
+    const tools=tenant.gatewayTools;
+    const messages=tools&&state.providerMessages?tools.authorizedMessages(state.providerMessages):state.providerMessages;
     if(!messages)throw new Error('Complete provider context was not authorized');
     const entry=this.#catalogEntry(state.model); const resolved=tenant.pool
       ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key),credentialSource:'byok' as const}
@@ -493,16 +494,24 @@ export class GovernedChatApplication implements ChatPipelineServices {
     if(tenant.db.run(this.#q.checkpointCredentialSource,state.credentialSource,state.reservation.reservationId).changes!==1)
       throw new Error('Provider credential source could not be checkpointed before dispatch');
     const controller=new AbortController(); this.#aborters.set(state.run.id,controller); const relay=()=>controller.abort(); signal.addEventListener('abort',relay,{once:true});
-    const request:ChatRequest={context:{requestId:tenant.requestId,streamId:state.run.id,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,groupIds:[],conversationId:state.run.conversationId,sourceMessageId:state.run.userMessageId,locale:'en'},provider:state.model.provider_key,protocol:entry.protocol,model:state.model.model_key,messages,tools:[],toolChoice:'none',maxOutputTokens:state.reservation.allowedMaxOutputTokens,reasoningEffort:state.reasoningEffort,stop:[],metadata:{gateDecisionId:authorized.preflightDecisionId},signal:controller.signal};
+    const request:ChatRequest={context:{requestId:tenant.requestId,streamId:state.run.id,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,groupIds:[],conversationId:state.run.conversationId,sourceMessageId:state.run.userMessageId,locale:'en'},provider:state.model.provider_key,protocol:entry.protocol,model:state.model.model_key,messages,tools:tools?.specs??[],toolChoice:tools?'auto':'none',maxOutputTokens:state.reservation.allowedMaxOutputTokens,reasoningEffort:state.reasoningEffort,stop:[],metadata:{gateDecisionId:authorized.preflightDecisionId},signal:controller.signal};
     let cumulative='',usage:Usage|null=null;
     try {
       for await(const event of provider.stream(request)){
+        tools?.receive(event);
         if(event.type==='start')state.providerRequestId=event.providerRequestId??request.context.requestId;
         else if(state.providerRequestId===null)state.providerRequestId=request.context.requestId;
         const chunk=this.#providerChunk(event);
         if(event.type==='finish')state.finishReason=event.reason;
         if(event.type==='usage'){usage=event.usage;state.usage=event.usage;}
         if(chunk&&chunk.type!=='usage'){cumulative+=chunk.text;state.postflightText=cumulative;yield chunk;}
+      }
+      if(tools?.calls.size){
+        const text=tools.complete();
+        const verdict=await this.gate(tenant,{direction:'inbound',text,runId:state.run.id},signal);
+        if(!['allow','flag'].includes(verdict.action)||verdict.effectiveText!==text)
+          throw Object.assign(new Error('Tool call blocked'),{code:'GATE_BLOCKED'});
+        cumulative+=text;
       }
       const finalUsage=usage??estimateUsage(request,cumulative);state.usage=finalUsage;this.#recordStateBilling(state,finalUsage);
       yield {type:'usage',inputTokens:finalUsage.inputTokens,outputTokens:finalUsage.outputTokens,costUsd:(state.providerCostMicrousd??0)/1_000_000};
