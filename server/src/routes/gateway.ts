@@ -3,6 +3,7 @@ import { createHash,randomBytes,randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import type { RequestPrincipal,TenantId,StreamEvent } from '../shared/api.js';
+import type { ChatMessage } from '../lib/providers/types.js';
 import type { TenantContext } from '../lib/http/index.js';
 import { RateLimiter } from '../lib/governance/rateLimit.js';
 import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
@@ -111,19 +112,28 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
   api.post('/chat/completions',async c=>{
     const {grant,p}=c.get('access');
     const body=await c.req.json().catch(()=>null);
-    if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length!==1
-      ||body.messages[0]?.role!=='user'||typeof body.messages[0].content!=='string'
+    if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128||body.messages.at(-1)?.role!=='user'
       ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream'].includes(k))){
-      return c.json(error('Expected model and one user text message'),400);
+      return c.json(error('Expected a model and up to 128 text messages ending with a user message'),400);
     }
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
+    const gatewayHistory:ChatMessage[]=[];
+    let characters=0;
+    for(const [i,message] of body.messages.entries()){
+      if(!message||typeof message.content!=='string'||!message.content.trim()
+        ||!['system','developer','user','assistant'].includes(message.role)
+        ||(i>0&&(message.role==='system'||message.role==='developer'))
+        ||Object.keys(message).some(k=>k!=='role'&&k!=='content')
+        ||(characters+=message.content.length)>100_000)return c.json(error('Invalid chat history'),400);
+      if(i<body.messages.length-1)gatewayHistory.push({role:message.role,content:[{type:'text',text:message.content}]});
+    }
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
-    const tenant:TenantContext={pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const tenant:TenantContext={gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
-      body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages[0].content,clientRequestId:requestId})
+      body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages.at(-1).content,clientRequestId:requestId})
     },{tenant});
     if(!response.ok||!response.body){
       await response.body?.cancel();

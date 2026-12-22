@@ -352,7 +352,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const run:ChatRun={id:runId,conversationId,userMessageId:userId,assistantMessageId,status:'gating',streamUrl:`/api/v1/chat/runs/${runId}/events`,createdAt:new Date(now).toISOString()};
     const assistant=this.#publicMessage({id:assistantMessageId,conversation_id:conversationId,parent_message_id:userId,role:'assistant',status:'pending',sequence_no:seq+1,model_catalog_id:model.id,provider_key:model.provider_key,input_tokens:null,output_tokens:null,cost_microusd:null,policy_action:null,created_at:now,text_content:''});
     const branchAt=mode==='create'?null:source!.sequence_no;
-    const history:ChatMessage[]=[...tdb.all(this.#q.history,conversationId,tenant.principal.userId,branchAt,branchAt??0).map(row=>({role:row.role,content:[{type:'text' as const,text:row.text_content??''}]})),{role:'user',content:[{type:'text',text:content}]}];
+    const history:ChatMessage[]=[...(tenant.gatewayHistory??[]),...tdb.all(this.#q.history,conversationId,tenant.principal.userId,branchAt,branchAt??0).map(row=>({role:row.role,content:[{type:'text' as const,text:row.text_content??''}]})),{role:'user',content:[{type:'text',text:content}]}];
     try{this.#database.transaction(()=>{
       this.#q.insertIdempotency.run(idempotencyId,tenant.principal.tenantId,tenant.principal.userId,idempotency.method,idempotency.path,idempotency.key,requestDigest,runId,conversationId,userId,assistantMessageId,now,now);
       if(routeDecisionId)this.#q.insertRoutingDecision.run(routeDecisionId,tenant.principal.tenantId,`chat:${idempotencyId}`,runId,tenant.principal.userId,routingMode,assistantRow?null:preferredProvider??null,requestedModel??null,routingEffort,

@@ -69,8 +69,9 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const app=new Hono<RouteEnv>();
   const owner=principal(userId,tenantId,randomUUID())!;
   app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
-  const seen:string[]=[];
+  const seen:string[]=[],payloads:string[]=[];
   t.mock.method(globalThis,'fetch',async(_input:unknown,init:RequestInit)=>{
+    payloads.push(String(init.body));
     seen.push(new Headers(init.headers).get('authorization')!);
     return new Response('data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}\n\ndata: {"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":8,"output_tokens":6}}}\n\n',
       {headers:{'Content-Type':'text/event-stream'}});
@@ -82,9 +83,12 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"pool"}'});
   const {token}=await issued.json() as {token:string};
   const send=()=>app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
-    body:JSON.stringify({model,messages:[{role:'user',content:'Hello world'}]})});
+    body:JSON.stringify({model,messages:[{role:'system',content:'Be concise'},{role:'user',content:'Earlier turn'},{role:'assistant',content:'Earlier answer'},{role:'user',content:'Hello world'}]})});
   const first=await send();
   assert.equal(first.status,200,await first.text());
+  assert.match(payloads[0]!,/Earlier turn/);
+  assert.match(payloads[0]!,/Earlier answer/);
+  assert.match(payloads[0]!,/Be concise/);
   const rest=await Promise.all([send(),send()]);
   assert.deepEqual(rest.map(r=>r.status).sort(),[200,429]);
   assert.deepEqual(seen,['Bearer test-fixture-FIRST','Bearer test-fixture-SECOND']);
