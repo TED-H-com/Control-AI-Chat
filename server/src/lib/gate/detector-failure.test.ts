@@ -53,3 +53,19 @@ test('both passes retain evidence after a closed detector fails and release no c
     assert.equal(verdict.displayParts,null);
   }
 });
+
+test('caller cancellation cannot turn into a fail-open detector result',async()=>{
+  for(const early of [true,false]){
+    const stop=new AbortController();
+    let started=0;
+    const detector:Detector={...failingDetector('open',false),async detect(){
+      started++;
+      stop.abort();
+      return new Promise<never>(()=>{});
+    }};
+    if(early)stop.abort();
+    const engine=new DefaultGateEngine({detectors:[detector]});
+    await assert.rejects(engine.evaluate({...context([rule()]),abortSignal:stop.signal}),{name:'AbortError'});
+    assert.equal(started,early?0:1);
+  }
+});
