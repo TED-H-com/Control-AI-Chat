@@ -53,12 +53,16 @@ export function planStreamRelease(rawText:string,verdict:StreamGateResult,drain=
       return { displayText: rawText.slice(0, cut), rawTail: rawText.slice(cut), protectedItemCount: 0 };
     }
 
-    let len=0;for(let i=0;i<rawText.length;i++){if(rawText.charCodeAt(i)>=0xD800&&rawText.charCodeAt(i)<=0xDBFF&&i+1<rawText.length&&rawText.charCodeAt(i+1)>=0xDC00&&rawText.charCodeAt(i+1)<=0xDFFF)i++;len++;}
-    const cut=drain?len:Math.max(0,len-POSTFLIGHT_STREAM_HOLDBACK_CODE_POINTS);
-    if(!drain&&len-cut>POSTFLIGHT_STREAM_MAX_RETAINED_CODE_POINTS)throw new Error('Inbound gate retained tail exceeds safe limit');
-    if (cut===0) return {displayText:'',rawTail:rawText,protectedItemCount:0};
-    let current=0,cutIndex=rawText.length;for(let i=0;i<rawText.length;i++){if(current===cut){cutIndex=i;break;}if(rawText.charCodeAt(i)>=0xD800&&rawText.charCodeAt(i)<=0xDBFF&&i+1<rawText.length&&rawText.charCodeAt(i+1)>=0xDC00&&rawText.charCodeAt(i+1)<=0xDFFF)i++;current++;}
-    return{displayText:rawText.slice(0,cutIndex),rawTail:rawText.slice(cutIndex),protectedItemCount:0};
+    // Count back through the held suffix, pairing only valid UTF-16 surrogates.
+    let cut=rawText.length,retained=0;
+    while(cut>0&&retained<POSTFLIGHT_STREAM_HOLDBACK_CODE_POINTS){
+      const low=rawText.charCodeAt(--cut),high=rawText.charCodeAt(cut-1);
+      if(low>=0xdc00&&low<=0xdfff&&high>=0xd800&&high<=0xdbff)cut--;
+      retained++;
+    }
+    if(drain)cut=rawText.length;
+    if(!drain&&retained>POSTFLIGHT_STREAM_MAX_RETAINED_CODE_POINTS)throw new Error('Inbound gate retained tail exceeds safe limit');
+    return {displayText:rawText.slice(0,cut),rawTail:rawText.slice(cut),protectedItemCount:0};
   }
 
   const raw=Array.from(rawText),replacements=[...(verdict.replacements??[])].sort((left,right)=>left.originalSpan.start-right.originalSpan.start||left.originalSpan.end-right.originalSpan.end);
