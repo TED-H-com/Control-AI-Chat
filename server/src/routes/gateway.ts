@@ -8,10 +8,12 @@ import type { TenantContext } from '../lib/http/index.js';
 import { RateLimiter } from '../lib/governance/rateLimit.js';
 import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
 import { createChatRoutes,type ChatPipelineServices } from './chat.js';
-import type { RouteEnv } from './types.js';
+import { mountDefinitions } from './http.js';
+import { routeDefinitions } from './catalog.js';
+import type { RouteEnv,RouteServices } from './types.js';
 
 interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
-  modules?:('models'|'chat')[];
+  modules?:('models'|'chat'|'files')[];
   gate?:'enforce'|'monitor'|'off';
   monitor?:boolean;
   blocked?:boolean;
@@ -19,6 +21,7 @@ interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;model
 interface Options {
   db:Database.Database;
   chat:ChatPipelineServices;
+  files?:RouteServices;
   forTenant:(scope:{tenantId:TenantId})=>TenantContext['db'];
   principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
   config:{grants:Grant[];upstreams?:Upstream[]};
@@ -27,12 +30,12 @@ type KeyRow={id:string;tenant_id:string;user_id:string;grant_id:string};
 const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
 const error=(message:string)=>({error:{message,type:'gateway_error'}});
 
-export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,config}:Options){
+export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,principal,config}:Options){
   const createAssignment=createPool(db,config.upstreams??[]);
   const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
   if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
   for(const grant of config.grants){
-    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models')))
+    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files')))
       ||(grant.monitor!==undefined&&typeof grant.monitor!=='boolean')
       ||(grant.blocked!==undefined&&typeof grant.blocked!=='boolean')
       ||(grant.gate!==undefined&&!['enforce','monitor','off'].includes(grant.gate))
@@ -81,6 +84,11 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
   });
   runs.use('*',governanceRateLimit(new RateLimiter(db)));
   runs.route('/',createChatRoutes(chat));
+  if(files){
+    const uploads=new Hono<RouteEnv>();
+    mountDefinitions(uploads,files,routeDefinitions.filter(d=>d.operation==='files.upload'));
+    runs.route('/',uploads);
+  }
   runs.onError((_e,c)=>c.json(error('Chat unavailable'),502));
   const base='/api/gateway/v1';
   const auth=db.prepare<[string],KeyRow>('SELECT id,tenant_id,user_id,grant_id FROM gateway_keys WHERE digest=?');
@@ -98,7 +106,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     const access=authenticate(c.req.header('Authorization'));
     if(!access)return c.json(error('Invalid key'),401);
     const {grant,p}=access;
-    const module=c.req.path===base+'/models'?'models':'chat';
+    const module=c.req.path===base+'/models'?'models':c.req.path===base+'/files'?'files':'chat';
     if(grant.blocked||(grant.modules&&!grant.modules.includes(module))){
       c.res=c.json(error('Access denied'),403);
     }else{
@@ -109,14 +117,28 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
       key:p.sessionId,grant:grant.id,module,status:c.res.status}));
   });
   api.get('/models',c=>c.json({object:'list',data:c.get('access').grant.models.map(id=>({id,object:'model'}))}));
+  api.post('/files',async c=>{
+    const {grant,p}=c.get('access');
+    if(!files||!grant.modules?.includes('files'))return c.json(error('File uploads unavailable'),403);
+    const requestId=randomUUID();
+    const tenant:TenantContext={principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const type=c.req.header('Content-Type')??'';
+    if(!/^multipart\/form-data;/i.test(type))return c.json(error('Expected multipart form data'),400);
+    return runs.request('/files',{method:'POST',signal:c.req.raw.signal,
+      headers:{'Content-Type':type,'Idempotency-Key':requestId},body:await c.req.arrayBuffer()},{tenant});
+  });
   api.post('/chat/completions',async c=>{
     const {grant,p}=c.get('access');
     const body=await c.req.json().catch(()=>null);
     if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128||body.messages.at(-1)?.role!=='user'
-      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream'].includes(k))){
+      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream','fileIds'].includes(k))){
       return c.json(error('Expected a model and up to 128 text messages ending with a user message'),400);
     }
     if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
+    if(body.fileIds!==undefined){
+      if(!grant.modules?.includes('files')||!p.permissions.has('file:read'))return c.json(error('Attachments unavailable'),403);
+      if(!Array.isArray(body.fileIds)||body.fileIds.length>10||body.fileIds.some((id:unknown)=>typeof id!=='string'||!id))return c.json(error('Invalid file IDs'),400);
+    }
     const gatewayHistory:ChatMessage[]=[];
     let characters=0;
     for(const [i,message] of body.messages.entries()){
@@ -133,7 +155,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,forTenant,principal,con
     const disconnect=new AbortController();
     const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
-      body:JSON.stringify({modelId:body.model,mode:'single',content:body.messages.at(-1).content,clientRequestId:requestId})
+      body:JSON.stringify({modelId:body.model,mode:'single',fileIds:body.fileIds,content:body.messages.at(-1).content,clientRequestId:requestId})
     },{tenant});
     if(!response.ok||!response.body){
       await response.body?.cancel();

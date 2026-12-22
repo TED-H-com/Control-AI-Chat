@@ -14,19 +14,24 @@ test('program keys are shown once, checked against live permissions and revocabl
   const tenantId=randomUUID() as TenantId,userId=randomUUID();
   provisionTenant(db,{tenantId,ownerUserId:userId,slug:'gateway-'+userId.slice(0,8),tenantName:'Gateway',
     ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
-  const owner:RequestPrincipal={tenantId,userId,membershipId:userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['chat:use'])};
+  const owner:RequestPrincipal={tenantId,userId,membershipId:userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['chat:use','file:write','file:read'])};
   let active=true,calls=0;
   const app=new Hono<RouteEnv>();
   app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
   const chat={
-    async createRun(){return {run:{id:randomUUID()},assistant:{modelId:'m',provider:'openai'},outboundText:'hello'}},
+    async createRun(_tenant:unknown,input:{fileIds?:string[]}){if(input.fileIds)assert.deepEqual(input.fileIds,['file-one']);return {run:{id:randomUUID()},assistant:{modelId:'m',provider:'openai'},outboundText:'hello'}},
     async gate(){return {action:'allow',decisionId:'d',effectiveText:'hello'}},
     async reserveBudget(){return {id:'r'}},async dispatchStarted(){},
     async *streamProvider(){calls++;yield {type:'text',text:'hello'};yield {type:'usage',inputTokens:2,outputTokens:1,costUsd:0}},
     async persistEvent(){},async complete(){return {content:'hello'}},async fail(){},async audit(){}
   } as unknown as ChatPipelineServices;
   mountGateway(app,{db,chat,forTenant,principal:()=>active?owner:null,
-    config:{grants:[{id:'sdk',tenantId,userId,models:['m']}]}});
+    files:{async execute(op,request){
+      assert.equal(op,'files.upload');
+      assert.equal(request.tenant?.principal.userId,userId);
+      assert.equal((request.body as {file:File}).file.name,'note.txt');
+      return {status:202,body:{id:'file-one'}};
+    }},config:{grants:[{id:'sdk',tenantId,userId,models:['m'],modules:['chat','files']}]}});
   const path='/api/v1/gateway/keys';
   const issued=await app.request(path,{method:'POST',body:JSON.stringify({grant:'sdk'})});
   assert.equal(issued.status,201);
@@ -40,8 +45,13 @@ test('program keys are shown once, checked against live permissions and revocabl
   assert.equal((await send(token,'unlisted')).status,403);
   const result=await send(token);
   assert.equal(result.status,200);
+  const data=new FormData();
+  data.set('file',new File(['hello'],'note.txt'));
+  data.set('projectId',randomUUID());
+  const uploaded=await app.request('/api/gateway/v1/files',{method:'POST',headers:{Authorization:'Bearer '+token},body:data});
+  assert.equal(uploaded.status,202);
   const sse=await app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
-    body:JSON.stringify({model:'m',messages:[{role:'user',content:'hello'}],stream:true})});
+    body:JSON.stringify({model:'m',messages:[{role:'user',content:'hello'}],fileIds:['file-one'],stream:true})});
   assert.match(sse.headers.get('Content-Type')??'',/^text\/event-stream/);
   const chunks=(await sse.text()).trim().split('\n\n');
   assert.equal(chunks.pop(),'data: [DONE]');

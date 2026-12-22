@@ -46,7 +46,7 @@ app.use('/api/v1/auth/password/reset',publicLoginRateLimit({path:'/api/v1/auth/p
 // not explain — and DEFAULT_UPLOAD_LIMIT, which exists for exactly this, was unused. It stays scoped
 // to the one multipart route; every JSON body keeps the 1 MiB default.
 const jsonLimit=requestSizeLimit(),uploadLimit=requestSizeLimit({maxBytes:DEFAULT_UPLOAD_LIMIT});
-app.use('/api/*',(c,next)=>(c.req.method==='POST'&&c.req.path==='/api/v1/files'?uploadLimit:jsonLimit)(c,next));
+app.use('/api/*',(c,next)=>(c.req.method==='POST'&&(c.req.path==='/api/v1/files'||c.req.path==='/api/gateway/v1/files')?uploadLimit:jsonLimit)(c,next));
 app.get('/api/health',(c) => {
   const database = statements.health.get()?.ok === 1 ? 'ok' : 'error';
   return c.json({status:database === 'ok' ? 'ok' : 'degraded',version:APP_VERSION,
@@ -64,7 +64,7 @@ const gatewayConfig=process.env.AI_GATEWAY_CONFIG;
 function readGatewayConfig(raw:string){
   try{return JSON.parse(raw)}catch{throw new Error('Invalid AI_GATEWAY_CONFIG JSON')}
 }
-mountGateway(app,{db,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
+mountGateway(app,{db,files:services,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
 app.route('/api/v1',createV1Routes(services));
 
 const webRoot = resolve(process.cwd(),'../web/dist');
