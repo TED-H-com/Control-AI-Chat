@@ -76,6 +76,32 @@ repeated failures.
   change the role of, or send a link to the owner. Every user, including the owner, can sign out their
   own sessions, and nobody else can sign out the owner.
 
+## Applications with manual approval
+
+Set `COMMUNITY_TENANT_SLUG` in the server environment to one existing active
+workspace slug and restart the service. Leave it empty to keep registration closed.
+Configure SMTP and a provider for the default group. From the built `server/`
+directory, run `node dist/scripts/community-check.js`. Exit 2 means a prerequisite
+is missing. The check reads configuration without contacting mail or model services.
+
+1. Share `/login?register=community`. Applicants provide a name and email.
+2. Review each address in `/admin/users`. Reject it or approve and email an
+   invitation. Page through large queues. Unreviewed requests expire after
+   30 days. Rejected applicants can reapply after 24 hours.
+3. Only the emailed link activates the approved member. It expires after 7 days.
+   Retry failed or expired invitations from the review list. A member can
+   sign in with a password after activation. Program keys require a separate grant.
+
+On a local SQLite fixture with 50,000 rejected applications and 100 pending,
+the first-page median fell from 5.42 ms to 0.178 ms over 100 warm queries.
+To verify enrollment, chat, streaming and revocation with simulated mail and models,
+run these checks from `server/` after building both server and web.
+
+```sh
+node scripts/community-smoke.mjs
+CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
+```
+
 ## Program keys and the chat gateway
 
 A signed-in user can create a program key in **Settings → Program keys** once an

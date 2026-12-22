@@ -28,8 +28,8 @@
       "zh": "一起使用 AI，權限與紀錄都清楚。"
     },
     "lede": {
-      "en": "Use browser chat or give programs revocable keys for multi-turn conversations, SSE, client tools and project files.",
-      "zh": "可用瀏覽器交談，也可簽發能撤銷的程式金鑰，支援多輪對話、SSE 串流、用戶端工具與專案附件。"
+      "en": "Review new members before they join. Use browser chat or issue revocable keys for multi-turn conversations, SSE, tools and project files.",
+      "zh": "新會員須先經人工審核。可用網頁聊天，也可簽發能撤銷的程式金鑰，支援多輪對話、SSE 串流、工具與專案附件。"
     },
     "primary": {
       "href": {
@@ -120,8 +120,8 @@
           "zh": "群組權限"
         },
         "body": {
-          "en": "Assign providers and models by group. Limit each program key to a user, model list and set of endpoints.",
-          "zh": "依群組分配供應商與模型。每把程式金鑰都綁定使用者，並可限制模型清單和可用端點。"
+          "en": "Approve each application and send a single-use link. Assign providers and models by group. Limit program keys separately.",
+          "zh": "每筆申請核准後寄送一次性啟用連結。依群組指定供應商和模型，另行授權程式金鑰。"
         }
       },
       {
@@ -222,13 +222,14 @@
       },
       {
         "title": {
-          "en": "Verify",
-          "zh": "確認"
+          "en": "Enable applications if needed",
+          "zh": "視需要開放申請"
         },
         "body": {
-          "en": "Try a bounded workflow and review its budget, content checks and audit records.",
-          "zh": "先試一段有限範圍的工作流程，檢查預算、內容處置與稽核紀錄。"
-        }
+          "en": "Set COMMUNITY_TENANT_SLUG to an active workspace, configure SMTP and restart. Run this from server/. Share /login?register=community and review in /admin/users.",
+          "zh": "指定啟用中的工作區代稱並設定 SMTP，重啟服務後在 server/ 執行檢查。分享 /login?register=community，於 /admin/users 審核。"
+        },
+        "code": "node dist/scripts/community-check.js"
       },
       {
         "title": {
@@ -357,8 +358,8 @@
         },
         "lines": [
           {
-            "en": "Check account and model access",
-            "zh": "核對帳號與模型權限"
+            "en": "Check active membership, grant and model access",
+            "zh": "確認帳號啟用狀態、金鑰授權及模型權限"
           }
         ]
       },
@@ -431,8 +432,8 @@
       "zh": "從聊天判定到稽核紀錄"
     },
     "intro": {
-      "en": "This local walkthrough uses synthetic requests and a simulated provider.",
-      "zh": "本機示範使用合成請求與模擬供應商。"
+      "en": "Local test with simulated mail and model replies. With 50,000 rejected applications, the first-page query median fell from 5.42 to 0.178 ms over 100 warm runs.",
+      "zh": "測試使用模擬郵件和模型回覆。本機資料庫有 5 萬筆已拒絕申請，暖機後查詢待審首頁 100 次，中位數從 5.42 降到 0.178 毫秒。"
     },
     "steps": [
       {
