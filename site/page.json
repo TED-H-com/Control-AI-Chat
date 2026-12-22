@@ -5,7 +5,7 @@
   "mark": "CA",
   "palette": "blue",
   "default_branch": "main",
-  "verified": "2026-10-23",
+  "verified": "2026-12-22",
   "license": {
     "label": "MIT",
     "href": "LICENSE"
@@ -28,8 +28,8 @@
       "zh": "一起使用 AI，權限與紀錄都清楚。"
     },
     "lede": {
-      "en": "Give employees access to the models their group can use. Inspect requests and responses, reserve budgets before calls, and keep a record of what happened on infrastructure you operate.",
-      "zh": "讓員工使用群組獲准的模型。在呼叫前後檢查內容、事先保留預算，並在自己管理的基礎架構上留下操作紀錄。"
+      "en": "Give employees browser chat and programs their own keys. Set model access, content checks and budgets on your server.",
+      "zh": "員工可用瀏覽器交談，程式可用專屬金鑰呼叫模型。模型權限、內容檢查與預算都由自己的伺服器管理。"
     },
     "primary": {
       "href": {
@@ -120,8 +120,8 @@
           "zh": "群組權限"
         },
         "body": {
-          "en": "Assign providers and models by group. Owners, administrators, compliance reviewers and members have different capabilities.",
-          "zh": "依群組分配供應商與模型。擁有者、管理員、法遵審核者與成員各有不同權限。"
+          "en": "Assign providers and models by group. Limit each program key to a user, model list and set of endpoints.",
+          "zh": "依群組分配供應商與模型。每把程式金鑰都綁定使用者，並可限制模型清單和可用端點。"
         }
       },
       {
@@ -216,8 +216,8 @@
           "zh": "設定"
         },
         "body": {
-          "en": "Create the owner account, configure provider credentials and assign model access.",
-          "zh": "建立擁有者帳號、設定供應商憑證並分配模型權限。"
+          "en": "Sign in as the owner created by the installer. Configure provider credentials and assign model access.",
+          "zh": "以安裝時建立的擁有者帳號登入，設定供應商憑證並分配模型權限。"
         }
       },
       {
@@ -229,6 +229,17 @@
           "en": "Try a bounded workflow and review its budget, content checks and audit records.",
           "zh": "先試一段有限範圍的工作流程，檢查預算、內容處置與稽核紀錄。"
         }
+      },
+      {
+        "title": {
+          "en": "List models with a program key",
+          "zh": "用程式金鑰列出模型"
+        },
+        "body": {
+          "en": "After an operator assigns access, create a key in Settings. Set BASE to the app origin and PROGRAM_KEY to the token displayed once.",
+          "zh": "管理員授權後，在設定頁建立金鑰。將 BASE 設為應用程式網址，PROGRAM_KEY 設為只顯示一次的金鑰。"
+        },
+        "code": "curl -fsS \"$BASE/api/gateway/v1/models\" -H \"Authorization: Bearer $PROGRAM_KEY\""
       }
     ]
   },
@@ -328,5 +339,78 @@
         "zh": "安全"
       }
     }
-  ]
+  ],
+  "architecture": {
+    "kicker": {
+      "en": "Chat gateway",
+      "zh": "聊天閘道"
+    },
+    "title": {
+      "en": "How a program reaches a model",
+      "zh": "程式如何呼叫模型"
+    },
+    "nodes": [
+      {
+        "name": {
+          "en": "Program key",
+          "zh": "程式金鑰"
+        },
+        "lines": [
+          {
+            "en": "Check account and model access",
+            "zh": "核對帳號與模型權限"
+          }
+        ]
+      },
+      {
+        "name": {
+          "en": "Workspace",
+          "zh": "工作空間"
+        },
+        "core": true,
+        "lines": [
+          {
+            "en": "Apply the grant policy and reserve budget",
+            "zh": "依授權檢查內容並預留預算"
+          }
+        ]
+      },
+      {
+        "name": {
+          "en": "Provider pool",
+          "zh": "供應商金鑰池"
+        },
+        "lines": [
+          {
+            "en": "Choose by priority or at random within quota",
+            "zh": "依優先順序或隨機選用有額度的金鑰"
+          }
+        ]
+      }
+    ],
+    "return": {
+      "en": "Apply output rules and settle usage before returning the answer.",
+      "zh": "套用輸出規則並結算用量，再回傳答案。"
+    },
+    "principles": {
+      "title": {
+        "en": "What stays on the server",
+        "zh": "哪些資料留在伺服器"
+      },
+      "items": [
+        {
+          "en": "Programs receive an issued key. Provider credentials stay in the server environment.",
+          "zh": "程式只取得核發的金鑰，上游憑證留在伺服器環境。"
+        },
+        {
+          "en": "Enforce, observe or skip tenant rules per grant. Chat records remain available.",
+          "zh": "可依授權強制執行、只觀察或略過租戶規則。系統仍保留對話紀錄。"
+        },
+        {
+          "en": "Local test on 96,000 code points across 31 runs. Median normalization time fell from 21.58 ms to 11.04 ms.",
+          "zh": "本機以 96,000 個碼點測量 31 次，正規化耗時中位數由 21.58 毫秒降至 11.04 毫秒。"
+        }
+      ]
+    }
+  }
 }

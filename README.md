@@ -18,7 +18,7 @@ a URL; Caddy's ACME traffic in standard mode; and Cloudflare Tunnel traffic in T
 
 ## What it does
 
-Every prompt is inspected before it reaches a provider, and every response is inspected before it
+In browser chat, every prompt is inspected before it reaches a provider, and every response is inspected before it
 reaches the user.
 
 ```
@@ -75,6 +75,79 @@ repeated failures.
   sign out, change the role of, or send a link to a compliance reviewer. Nobody can suspend, remove,
   change the role of, or send a link to the owner. Every user, including the owner, can sign out their
   own sessions, and nobody else can sign out the owner.
+
+## Program keys and the chat gateway
+
+A signed-in user can create a program key in **Settings → Program keys** once an
+operator assigns a grant. The gateway is opt-in. With no grants, no user can issue a key.
+
+```text
+program → Bearer key → live account, grant and group access → input policy
+        → budget reservation → upstream quota and selection → provider
+        → output policy → settlement and audit → JSON completion
+```
+
+### Configure the server
+
+Enable the provider and grant the user group access to the model first. Configure the workspace provider credential even when the pool supplies a separate key.
+Set these variables in the server environment and restart the service. Replace TENANT,
+USER and MODEL with the workspace, user and tenant model IDs. Use the model ID from
+`GET /api/v1/models`, not a vendor model name. Supply both secrets from your secret
+store. Keep them out of browser builds, source control and logs.
+
+```sh
+export AI_GATEWAY_KEY_PRIMARY="${PRIMARY_SECRET:?}"
+export AI_GATEWAY_KEY_RESERVE="${RESERVE_SECRET:?}"
+export AI_GATEWAY_CONFIG='{"upstreams":[{"tenantId":"TENANT","id":"PRIMARY","provider":"openai","priority":1,"quota":500},{"tenantId":"TENANT","id":"RESERVE","provider":"openai","priority":2,"quota":100}],"grants":[{"tenantId":"TENANT","userId":"USER","id":"reports","models":["MODEL"],"upstreams":["PRIMARY","RESERVE"],"strategy":"priority","modules":["models","chat"],"gate":"enforce","monitor":true,"blocked":false}]}'
+```
+
+- Each upstream ID names a server variable with prefix `AI_GATEWAY_KEY_`. Use unique
+  uppercase IDs and distinct secrets. Pool providers are `openai`, `anthropic`, `google`
+  and `xai`. Omitting the grant's `upstreams` uses the workspace's existing provider
+  resolution without a pool quota.
+- Lower priority numbers go first. `random` chooses among granted keys for the selected
+  provider. Exhausted keys are skipped. A quota counts dispatch attempts, including
+  failed calls. SQLite increments `gateway_usage.used` atomically per tenant and
+  upstream ID. A restart or secret rotation retains that count. Raise the cumulative
+  ceiling to add capacity. Exhaustion returns HTTP 429. This counter is independent
+  of the provider's invoice and the workspace budget.
+- Grants bind keys to one tenant and user. Give different programs separate grant
+  IDs for different rules. `models` lists allowed model IDs. `modules` defaults to
+  both endpoints. Use `["models"]` for discovery only or `["chat"]` for calls only.
+  Set `blocked` to true to suspend a grant. Restart after changing the environment.
+- `gate` defaults to `enforce`. Browser confirmation and approval actions block program
+  calls. `monitor` mode turns tenant interventions into flags. `off` skips tenant rules.
+  Both relaxed modes can send sensitive text to a provider. Use relaxed modes only for explicitly approved workloads.
+  The separate boolean `monitor` controls gateway request logs with tenant, key ID,
+  grant, module and status. Turning it off leaves chat history, accounting and core
+  audit records in place.
+
+### Make a request
+
+Choose **Create key** next to the grant. Save the token immediately in the program's
+secret store. Only the digest is stored. Revoke unused keys in Settings. Each user
+can hold up to 20 keys. The browser management endpoints use session authentication
+at `/api/v1/gateway/keys` with GET, POST and DELETE by ID.
+
+```sh
+# Set BASE to the application origin and PROGRAM_KEY to the issued token.
+curl -fsS "$BASE/api/gateway/v1/models" -H "Authorization: Bearer $PROGRAM_KEY"
+curl -fsS "$BASE/api/gateway/v1/chat/completions" \
+  -H "Authorization: Bearer $PROGRAM_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"MODEL","messages":[{"role":"user","content":"Summarize this note."}],"stream":false}'
+```
+
+Read `choices[0].message.content` and `usage`. This Chat Completions subset accepts
+one user text message per call. Streaming, tools, attachments and multi-turn input
+are unsupported. Invalid keys return 401. Grant denials return 403.
+
+### Gate performance
+
+The gate collects detector evidence before computing the final verdict. Cancellation
+stops dispatch, and normalization preserves original Unicode spans without building
+an array per character. In a local Node 24.22.1 benchmark of 96,000 mixed code
+points, median normalization time fell from 21.58 ms to 11.04 ms over 31 measured
+runs after 10 warmups. This measures normalization alone.
 
 ## What you need
 
