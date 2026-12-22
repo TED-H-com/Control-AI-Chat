@@ -1,5 +1,5 @@
 import { GatewayTools,toolHistory } from './gateway-tools.js';
-import { createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
+import { mountAdmin,type GatewayConfig,type Grant } from './gateway-admin.js';
 import { createHash,randomBytes,randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -13,38 +13,20 @@ import { mountDefinitions } from './http.js';
 import { routeDefinitions } from './catalog.js';
 import type { RouteEnv,RouteServices } from './types.js';
 
-interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
-  modules?:('models'|'chat'|'files'|'tools')[];
-  gate?:'enforce'|'monitor'|'off';
-  monitor?:boolean;
-  blocked?:boolean;
-}
 interface Options {
   db:Database.Database;
   chat:ChatPipelineServices;
   files?:RouteServices;
   forTenant:(scope:{tenantId:TenantId})=>TenantContext['db'];
   principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
-  config:{grants:Grant[];upstreams?:Upstream[]};
+  config:GatewayConfig;
 }
 type KeyRow={id:string;tenant_id:string;user_id:string;grant_id:string};
 const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
 const error=(message:string)=>({error:{message,type:'gateway_error'}});
 
 export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,principal,config}:Options){
-  const createAssignment=createPool(db,config.upstreams??[]);
-  const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
-  if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
-  for(const grant of config.grants){
-    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files'&&m!=='tools')))
-      ||(grant.monitor!==undefined&&typeof grant.monitor!=='boolean')
-      ||(grant.blocked!==undefined&&typeof grant.blocked!=='boolean')
-      ||(grant.gate!==undefined&&!['enforce','monitor','off'].includes(grant.gate))
-      ||typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
-      ||!grant.tenantId||!grant.userId||!Array.isArray(grant.models)||!grant.models.length
-      ||grant.models.some(m=>typeof m!=='string'||!m.trim()))throw new Error('Invalid gateway grant');
-    grants.set(grant.id,{...grant,assignment:createAssignment(grant)});
-  }
+  const {current,canManage}=mountAdmin(app,db,config);
   const owns=(g:Grant,p:RequestPrincipal)=>g.tenantId===p.tenantId&&g.userId===p.userId;
   const path='/api/v1/gateway/keys';
   app.use(path+'/*',async(c,next)=>{
@@ -55,12 +37,12 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
   app.get(path,c=>{
     const p=c.get('principal');
     const keys=db.prepare('SELECT id,grant_id AS grantId,created_at AS createdAt FROM gateway_keys WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC').all(p.tenantId,p.userId);
-    return c.json({keys,grants:[...grants.values()].filter(g=>!g.blocked&&owns(g,p)).map(({id,models})=>({id,models}))});
+    return c.json({keys,canManage:canManage(p),grants:[...current(p.tenantId).values()].filter(g=>!g.blocked&&owns(g,p)).map(({id,models})=>({id,models}))});
   });
   app.post(path,async c=>{
     const p=c.get('principal');
     const body=await c.req.json().catch(()=>null);
-    const grant=grants.get(body?.grant);
+    const grant=current(p.tenantId).get(body?.grant);
     if(!grant||grant.blocked||!owns(grant,p))return c.json(error('Grant unavailable'),403);
     const id=randomUUID(),token='gw_'+randomBytes(32).toString('base64url');
     const result=db.prepare(`INSERT INTO gateway_keys(id,tenant_id,user_id,grant_id,digest,created_at)
@@ -97,7 +79,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     const token=/^Bearer (gw_[\w-]{43})$/i.exec(header??'')?.[1];
     const key=token&&auth.get(digest(token));
     if(!key)return null;
-    const grant=grants.get(key.grant_id);
+    const grant=current(key.tenant_id).get(key.grant_id);
     const p=grant&&principal(key.user_id,key.tenant_id,key.id);
     return grant&&p?.permissions.has('chat:use')&&owns(grant,p)?{grant,p}:null;
   }

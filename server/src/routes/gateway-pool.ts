@@ -6,7 +6,7 @@ type Vendor='openai'|'anthropic'|'google'|'xai';
 export interface Upstream {id:string;provider:Vendor;tenantId:string;quota:number;priority:number}
 export interface PoolGrant {tenantId:string;upstreams?:string[];strategy?:'priority'|'random'}
 
-export function createPool(db:Database.Database,upstreams:Upstream[]){
+export function createPool(db:Database.Database,upstreams:Upstream[],revision=0){
   const slots=new Map<string,Upstream & {client:ReturnType<ProviderRegistry['get']>}>();
   const secrets=new Set<string>();
   for(const item of upstreams){
@@ -36,7 +36,8 @@ export function createPool(db:Database.Database,upstreams:Upstream[]){
         accepts:(id:string,provider:string)=>model===id&&allowed.some(s=>s.provider===provider),
         acquire(id:string,provider:string){
           if(id!==model||!db.prepare(`SELECT 1 FROM gateway_keys k JOIN provider_config p ON p.tenant_id=k.tenant_id
-            WHERE k.id=? AND k.tenant_id=? AND p.provider_key=? AND p.enabled=1`).get(keyId,grant.tenantId,provider))
+            WHERE k.id=? AND k.tenant_id=? AND p.provider_key=? AND p.enabled=1
+            AND coalesce((SELECT revision FROM gateway_settings WHERE tenant_id=k.tenant_id),0)=?`).get(keyId,grant.tenantId,provider,revision))
             throw new Error('Gateway access withdrawn');
           const candidates=allowed.filter(s=>s.provider===provider&&s.quota>0);
           while(candidates.length){

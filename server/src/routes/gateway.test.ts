@@ -167,3 +167,48 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   delete process.env.AI_GATEWAY_KEY_TOOL;
   for(const {id} of upstreams)delete process.env['AI_GATEWAY_KEY_'+id];
 });
+
+test('delegated tenant owners rotate assignments with revision checks and cannot transfer live tokens',async()=>{
+  const tenantId=randomUUID() as TenantId,userId=randomUUID();
+  provisionTenant(db,{tenantId,ownerUserId:userId,slug:'admin-'+userId.slice(0,8),tenantName:'Gateway',
+    ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
+  const owner=principal(userId,tenantId,randomUUID())!;
+  let actor=owner;
+  process.env.AI_GATEWAY_KEY_ADMIN='fake-credential-admin';
+  const upstream={id:'ADMIN',tenantId,provider:'openai' as const,priority:1,quota:5};
+  function mount(adminTenants:string[]){
+    const app=new Hono<RouteEnv>();
+    app.use('/api/v1/*',async(c,next)=>{c.set('principal',actor);await next()});
+    mountGateway(app,{db,chat:services.chat,principal,forTenant,config:{adminTenants,grants:[],upstreams:[upstream]}});
+    return app;
+  }
+  const path='/api/v1/gateway/admin';
+  const app=mount([tenantId]);
+  assert.equal((await mount([]).request(path)).status,403);
+  actor={...owner,roles:['member']};
+  assert.equal((await app.request(path)).status,403);
+  actor=owner;
+  const snapshot=await (await app.request(path)).json() as any;
+  assert.equal(snapshot.users[0].id,userId);
+  assert.ok(!JSON.stringify(snapshot).includes('fake-credential'));
+  const model=snapshot.models.find((m:any)=>m.provider==='openai').id;
+  const grant={id:'example',tenantId,userId,models:[model],upstreams:['ADMIN'],modules:['chat','models']};
+  const save=(grants:unknown[],revision=0,upstreams:unknown[]=[upstream])=>app.request(path,{method:'PUT',
+    body:JSON.stringify({grants,revision,upstreams})});
+  assert.equal((await save([{...grant,userId:randomUUID()}])).status,400);
+  assert.equal((await save([{...grant,upstreams:undefined}])).status,400);
+  assert.equal((await save([grant],0,[{...upstream,id:'OTHER'}])).status,400);
+  assert.equal((await save([grant])).status,200);
+  assert.equal((await save([])).status,409);
+  const keys='/api/v1/gateway/keys';
+  const issued=await mount([tenantId]).request(keys,{method:'POST',body:'{"grant":"example"}'});
+  assert.equal(issued.status,201);
+  const {token}=await issued.json() as any;
+  const models=()=>app.request('/api/gateway/v1/models',{headers:{Authorization:'Bearer '+token}});
+  assert.equal((await models()).status,200);
+  assert.equal((await save([{...grant,blocked:true}],1)).status,200);
+  assert.equal((await models()).status,403);
+  assert.equal((await save([],2)).status,200);
+  assert.equal((await save([grant],3)).status,200);
+  assert.equal((await models()).status,401);
+});

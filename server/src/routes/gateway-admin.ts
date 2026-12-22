@@ -1,0 +1,119 @@
+import type Database from 'better-sqlite3';
+import type { Hono } from 'hono';
+import type { RequestPrincipal } from '../shared/api.js';
+import type { RouteEnv } from './types.js';
+import { createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
+
+export interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
+  modules?:('models'|'chat'|'files'|'tools')[];
+  gate?:'enforce'|'monitor'|'off';
+  monitor?:boolean;
+  blocked?:boolean;
+}
+export interface GatewayConfig {grants:Grant[];upstreams?:Upstream[];adminTenants?:string[]}
+
+function compile(db:Database.Database,config:GatewayConfig,revision=0){
+  const createAssignment=createPool(db,config.upstreams??[],revision);
+  const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
+  if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
+  for(const grant of config.grants){
+    if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files'&&m!=='tools')))
+      ||(grant.monitor!==undefined&&typeof grant.monitor!=='boolean')
+      ||(grant.blocked!==undefined&&typeof grant.blocked!=='boolean')
+      ||(grant.gate!==undefined&&!['enforce','monitor','off'].includes(grant.gate))
+      ||typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
+      ||!grant.tenantId||!grant.userId||!Array.isArray(grant.models)||!grant.models.length
+      ||grant.models.some(m=>typeof m!=='string'||!m.trim()))throw new Error('Invalid gateway grant');
+    grants.set(grant.id,{...grant,assignment:createAssignment(grant)});
+  }
+  return grants;
+}
+
+type Policy={grants:Grant[];upstreams:Upstream[]};
+type Snapshot=Policy & {revision:number};
+
+export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:GatewayConfig){
+  const defaults=compile(db,config);
+  if(config.adminTenants!==undefined&&(!Array.isArray(config.adminTenants)||config.adminTenants.some(t=>typeof t!=='string'||!t)))throw new Error('Invalid gateway delegation');
+  const delegated=new Set(config.adminTenants);
+  const canManage=(p:RequestPrincipal)=>delegated.has(p.tenantId)&&p.roles.includes('owner');
+  const settings=db.prepare<[string],{revision:number;policy:string}>('SELECT revision,policy FROM gateway_settings WHERE tenant_id=?');
+  const slots=(tenantId:string)=>(config.upstreams??[]).filter(s=>s.tenantId===tenantId);
+  const members=db.prepare<[string],{id:string;name:string}>("SELECT id,display_name name FROM users WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY name");
+  const catalog=db.prepare<[string],{id:string;name:string;provider:string}>('SELECT id,display_name name,provider_key provider FROM model_catalog WHERE tenant_id=? AND enabled=1 ORDER BY name');
+  const keys=db.prepare('SELECT id,user_id userId,grant_id grantId FROM gateway_keys WHERE tenant_id=?');
+  const cache=new Map<string,{revision:number;entries:ReturnType<typeof compile>}>();
+  const allowedSlots=(tenantId:string,policy:Policy)=>{
+    const registered=slots(tenantId);
+    return policy.upstreams.every(s=>s.tenantId===tenantId&&registered.some(r=>r.id===s.id&&r.provider===s.provider));
+  };
+  function current(tenantId:string){
+    const row=settings.get(tenantId);
+    if(!row)return defaults;
+    if(!delegated.has(tenantId))return new Map<string,never>();
+    const cached=cache.get(tenantId);
+    if(cached?.revision===row.revision)return cached.entries;
+    const policy=JSON.parse(row.policy) as Policy;
+    // Removing or reassigning an operator slot cannot give it to the old tenant.
+    const entries=allowedSlots(tenantId,policy)?compile(db,policy,row.revision):new Map<string,never>();
+    cache.set(tenantId,{revision:row.revision,entries});
+    return entries;
+  }
+  function snapshot(tenantId:string){
+    const row=settings.get(tenantId);
+    const policy:Policy=row?JSON.parse(row.policy):{grants:config.grants.filter(g=>g.tenantId===tenantId),upstreams:[]};
+    const upstreams=slots(tenantId).map(s=>policy.upstreams.find(o=>o.id===s.id&&o.provider===s.provider)??s);
+    return {revision:row?.revision??0,tenantId,grants:policy.grants,upstreams,keys:keys.all(tenantId),
+      users:members.all(tenantId),models:catalog.all(tenantId)};
+  }
+  function validate(tenantId:string,body:Snapshot){
+    if(!Array.isArray(body.grants)||body.grants.length>500||!Array.isArray(body.upstreams)
+      ||!allowedSlots(tenantId,body)||body.upstreams.length!==slots(tenantId).length)throw new Error();
+    const users=new Set(members.all(tenantId).map(u=>u.id));
+    const models=catalog.all(tenantId);
+    for(const slot of body.upstreams){
+      if(Object.keys(slot).some(k=>!['id','tenantId','provider','priority','quota'].includes(k)))throw new Error();
+    }
+    for(const g of body.grants){
+      if(g.tenantId!==tenantId||!users.has(g.userId)||!Array.isArray(g.upstreams)||!g.upstreams.length
+        ||Object.keys(g).some(k=>!['id','tenantId','userId','modules','models','gate','blocked','monitor','strategy','upstreams'].includes(k))
+        ||!g.models.every(id=>models.some(m=>m.id===id&&body.upstreams.some(s=>s.provider===m.provider&&g.upstreams!.includes(s.id)))))throw new Error();
+    }
+    const policy={grants:body.grants,upstreams:body.upstreams};
+    compile(db,policy);
+    return policy;
+  }
+  const save=db.transaction((tenantId:string,userId:string,revision:number,policy:Policy)=>{
+    if((settings.get(tenantId)?.revision??0)!==revision)return false;
+    db.prepare(`INSERT INTO gateway_settings(tenant_id,revision,policy,author,updated_at) VALUES (?,1,?,?,?)
+      ON CONFLICT(tenant_id) DO UPDATE SET revision=revision+1,policy=excluded.policy,author=excluded.author,updated_at=excluded.updated_at`)
+      .run(tenantId,JSON.stringify(policy),userId,Date.now());
+    db.prepare(`DELETE FROM gateway_keys WHERE tenant_id=? AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) g WHERE g.value->>'id'=grant_id AND g.value->>'userId'=user_id)`)
+      .run(tenantId,JSON.stringify(policy.grants));
+    return true;
+  });
+  const path='/api/v1/gateway/admin';
+  app.use(path+'/*',async(c,next)=>{
+    c.header('Cache-Control','no-store');
+    if(!c.get('principal')||!canManage(c.get('principal')))return c.json({error:{message:'Owner delegation required'}},403);
+    await next();
+  });
+  app.get(path,c=>c.json(snapshot(c.get('principal').tenantId)));
+  app.put(path,async c=>{
+    const {tenantId,userId}=c.get('principal');
+    const body=await c.req.json<Snapshot>().catch(()=>null);
+    let policy:Policy;
+    try{
+      if(!body||!Number.isSafeInteger(body.revision))throw new Error();
+      policy=validate(tenantId,body);
+    }catch{return c.json({error:{message:'Invalid gateway policy'}},400)}
+    if(!save.immediate(tenantId,userId,body.revision,policy))return c.json({error:{message:'Reload current policy'}},409);
+    return c.json(snapshot(tenantId));
+  });
+  app.delete(path+'/keys/:id',c=>{
+    db.prepare('DELETE FROM gateway_keys WHERE tenant_id=? AND id=?').run(c.get('principal').tenantId,c.req.param('id'));
+    return c.body(null,204);
+  });
+  return {current,canManage};
+}
