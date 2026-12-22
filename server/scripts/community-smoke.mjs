@@ -95,6 +95,20 @@ try{
   assert.deepEqual(role,['member']);
   assert.equal(db.prepare('SELECT count(*) FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE u.email=?').pluck().get(email),1);
   assert.equal((await api('auth/login',{email,password,tenantSlug:'community'})).status,200);
+  const edit=async(id,body)=>{
+    const version=db.prepare('SELECT updated_at FROM users WHERE id=?').pluck().get(id);
+    return fetch(origin+'/api/v1/admin/users/'+id,{method:body?'PATCH':'DELETE',
+      headers:{Origin:origin,Cookie:owner,'If-Match':'"'+version+'"','Idempotency-Key':randomUUID(),
+        ...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  };
+  await api('auth/community',{email:'second@example.org',displayName:'Second'});
+  const next=(await queue()).find(row=>row.email==='second@example.org');
+  assert.equal((await api('admin/registrations/'+next.id+'/decision',{decision:'approve'},owner)).status,201);
+  const second=db.prepare('SELECT id FROM users WHERE email=?').pluck().get('second@example.org');
+  const secondToken=messages.at(-1).text.match(/#([\w-]{43})/)[1];
+  assert.equal((await edit(second,{status:'active'})).status,422);
+  assert.equal((await edit(second)).status,204);
+  assert.ok((await api('auth/password/reset',{token:secondToken,password})).status>=400);
   console.log('PASS application, approval, SMTP retry, activation, login, permissions and model access');
 }catch(error){console.error(error);process.exit(1)}
 finally{process.kill(process.pid,'SIGTERM')}
