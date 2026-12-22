@@ -178,3 +178,20 @@ test("reasoning effort reaches each provider's supported request field", async (
   }
   assert.deepEqual(JSON.parse(sent).reasoning, { effort: "high", summary: "auto" });
 });
+
+test('Gemini calls retain distinct identities across chunks and turns',async t=>{
+  const {createGeminiProvider}=await import('./gemini.js');
+  const call={content:{parts:[{functionCall:{name:'look_up',args:{}}}]}};
+  const sse=[call,{...call,finishReason:'STOP'}].map(item=>'data: '+JSON.stringify({candidates:[item]})+'\n\n').join('');
+  t.mock.method(globalThis,'fetch',async()=>new Response(sse,{headers:{'Content-Type':'text/event-stream'}}));
+  const ids:string[]=[];
+  for(let turn=0;turn<2;turn++){
+    const indexes:number[]=[];
+    const provider=createGeminiProvider('fixture-local');
+    for await(const event of provider.stream({...request(),provider:'google',protocol:'google_generate_content'})){
+      if(event.type==='tool_call_start'){ids.push(event.callId);indexes.push(event.index)}
+    }
+    assert.deepEqual(indexes,[0,1]);
+  }
+  assert.equal(new Set(ids).size,4);
+});

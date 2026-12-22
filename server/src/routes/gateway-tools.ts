@@ -15,6 +15,8 @@ export class GatewayTools {
   readonly schema:string;
   readonly calls=new Map<number,Call>();
   private bytes=0;
+  private accepted=false;
+  private finished=false;
   constructor(input:unknown){
     if(!Array.isArray(input)||!input.length||input.length>32)throw invalid();
     for(const tool of input){
@@ -35,6 +37,10 @@ export class GatewayTools {
     return messages.filter((_,i)=>i!==index);
   }
   receive(event:StreamEvent){
+    if(event.type==='finish'){
+      this.accepted=!this.finished&&(event.reason==='stop'||event.reason==='tool_call');
+      this.finished=true;
+    }else if(event.type==='error'||(this.finished&&event.type.startsWith('tool_call_')))throw invalid();
     if(event.type==='tool_call_start'){
       if(this.calls.size>=32||this.calls.has(event.index)||!this.specs.some(t=>t.name===event.name)
         ||!Number.isSafeInteger(event.index)||event.index<0||!validId(event.callId)
@@ -47,6 +53,7 @@ export class GatewayTools {
     }
   }
   complete(){
+    if(!this.accepted)throw invalid();
     for(const call of this.calls.values()){
       if(!call.function.arguments)call.function.arguments='{}';
       checkArguments(call.function.arguments);

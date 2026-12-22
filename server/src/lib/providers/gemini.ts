@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { dataUrl, documentText, textOf } from "./attachments.js";
 import {
   NormalizedProviderError,
@@ -62,6 +63,8 @@ export function createGeminiProvider(
             false,
             "The AI provider returned no stream.",
           );
+        const responseId=randomUUID();
+        let nextCall=0;
         let started = false,
           terminal = false;
         for await (const record of parseSse(response.body, request.signal)) {
@@ -102,7 +105,8 @@ export function createGeminiProvider(
                   }
                 : { type: "text_delta", index, delta: part.text };
             if (part.functionCall) {
-              const id = `function-${index}`;
+              const index=nextCall++;
+              const id=`function-${responseId}-${index}`;
               yield {
                 type: "tool_call_start",
                 index,

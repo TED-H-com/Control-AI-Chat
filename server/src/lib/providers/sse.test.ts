@@ -31,3 +31,17 @@ test("SSE ignores comments and preserves data whitespace", async () => {
   for await (const record of parseSse(bytes([": ping\n\ndata:  x \n\n"]), new AbortController().signal)) records.push(record);
   assert.equal(records[0]?.data, " x ");
 });
+
+test('early iterator exit cancels unread provider data',async()=>{
+  let cancelled=false;
+  const body=new ReadableStream<Uint8Array>({
+    start(controller){controller.enqueue(new TextEncoder().encode('data: first\n\n'))},
+    cancel(){cancelled=true}
+  });
+  for await(const record of parseSse(body,new AbortController().signal)){
+    assert.equal(record.data,'first');
+    break;
+  }
+  assert.equal(cancelled,true);
+  assert.equal(body.locked,false);
+});

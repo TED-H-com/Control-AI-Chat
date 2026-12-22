@@ -496,7 +496,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
       throw new Error('Provider credential source could not be checkpointed before dispatch');
     const controller=new AbortController(); this.#aborters.set(state.run.id,controller); const relay=()=>controller.abort(); signal.addEventListener('abort',relay,{once:true});
     const request:ChatRequest={context:{requestId:tenant.requestId,streamId:state.run.id,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,groupIds:[],conversationId:state.run.conversationId,sourceMessageId:state.run.userMessageId,locale:'en'},provider:state.model.provider_key,protocol:entry.protocol,model:state.model.model_key,messages,tools:tools?.specs??[],toolChoice:tools?'auto':'none',maxOutputTokens:state.reservation.allowedMaxOutputTokens,reasoningEffort:state.reasoningEffort,stop:[],metadata:{gateDecisionId:authorized.preflightDecisionId},signal:controller.signal};
-    let cumulative='',usage:Usage|null=null;
+    let cumulative='',usage:Usage|null=null,providerFinished=false;
     try {
       for await(const event of provider.stream(request)){
         tools?.receive(event);
@@ -507,6 +507,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
         if(event.type==='usage'){usage=event.usage;state.usage=event.usage;}
         if(chunk&&chunk.type!=='usage'){cumulative+=chunk.text;state.postflightText=cumulative;yield chunk;}
       }
+      providerFinished=true;
       if(tools?.calls.size){
         const text=tools.complete();
         const verdict=await this.gate(tenant,{direction:'inbound',text,runId:state.run.id},signal);
@@ -525,6 +526,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     finally {
       signal.removeEventListener('abort',relay);
       this.#aborters.delete(state.run.id);
+      if(!providerFinished)controller.abort();
       if(tenant.pool){
         if(!state.usage&&(usage||cumulative||state.providerRequestId)){
           state.usage=usage??estimateUsage(request,cumulative);

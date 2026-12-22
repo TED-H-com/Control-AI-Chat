@@ -12,12 +12,14 @@ export async function* parseSse(
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: false });
   let buffer = "";
+  let exhausted = false;
   const abort = () => void reader.cancel(signal.reason).catch(() => {});
   signal.addEventListener("abort", abort, { once: true });
   try {
     while (true) {
       if (signal.aborted) throw signal.reason;
       const { done, value } = await reader.read();
+      exhausted = done;
       buffer += decoder.decode(value, { stream: !done });
       if (buffer.length > MAX) throw new Error("SSE record exceeds 1 MiB");
       let match: RegExpExecArray | null;
@@ -37,6 +39,9 @@ export async function* parseSse(
     }
   } finally {
     signal.removeEventListener("abort", abort);
+    if (!exhausted && !signal.aborted) {
+      void reader.cancel().catch(() => console.warn("Provider SSE cancellation failed"));
+    }
     reader.releaseLock();
   }
 }

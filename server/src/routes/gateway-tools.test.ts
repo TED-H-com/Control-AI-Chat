@@ -29,3 +29,14 @@ test('malformed, ambiguous or incomplete function turns never enter quoted histo
   const history=toolHistory([{...turn,tool_calls:[call,second]},{...result,tool_call_id:'other'},result]);
   assert.deepEqual(history.map(item=>item.role),['assistant','user','user']);
 });
+
+test('only successful terminal provider events authorize function calls',()=>{
+  for(const reason of [undefined,'unknown','content_filter','length','stop','tool_call'] as const){
+    const tools=new GatewayTools([tool]);
+    tools.receive(start);
+    tools.receive({type:'tool_call_delta',index:0,callId:'id',argumentsDelta:'{"city":"Taipei"}'});
+    if(reason)tools.receive({type:'finish',reason});
+    if(reason==='stop'||reason==='tool_call')assert.match(tools.complete(),/Taipei/);
+    else assert.throws(()=>tools.complete());
+  }
+});
