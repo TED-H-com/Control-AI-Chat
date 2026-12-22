@@ -32,11 +32,11 @@ function primaryRole(roles:readonly TenantRole[]):TenantRole {
 }
 
 export interface AccountPolicySubject {readonly userId:string;readonly roles:readonly TenantRole[]}
-export interface AccountPolicyTarget extends AccountPolicySubject {readonly status:string}
+export interface AccountPolicyTarget extends AccountPolicySubject {readonly status:string;readonly communityInvite?:boolean}
 
 export function credentialLinkForAccount(caller:AccountPolicySubject,target:AccountPolicyTarget):'setup'|'reset'|null {
   if(caller.userId===target.userId||!canActOnAccount(caller.roles,target.roles))return null;
-  if(target.status==='invited')return hasGovernancePermission(caller.roles,'member.invite')?'setup':null;
+  if(target.status==='invited')return !target.communityInvite&&hasGovernancePermission(caller.roles,'member.invite')?'setup':null;
   if(target.status!=='active')return null;
   if(caller.roles.includes('owner'))return'reset';
   return caller.roles.includes('admin')&&primaryRole(target.roles)==='member'?'reset':null;

@@ -99,6 +99,13 @@ try{
   const token=messages[0].text.match(/#([\w-]{43})/)[1];
   const consume=()=>api('auth/password/reset',{token,password});
   const invitedId=db.prepare('SELECT id FROM users WHERE email=?').pluck().get(email);
+  const replacement=await api("admin/users/"+invitedId+"/credential-link",{},owner);
+  assert.equal(replacement.status,403,"ordinary setup must not supersede a community invitation");
+  const {issueOperatorPasswordLink}=await import('../dist/scripts/issue-password-link-core.js');
+  const audit={transact:work=>db.transaction(()=>work({append(){}})).immediate()};
+  assert.throws(()=>issueOperatorPasswordLink(db,audit,{workspaceSlug:'community',email,appOrigin:origin}),/community invitation/);
+  const applicants=await (await api('admin/users',null,owner)).json();
+  assert.equal(applicants.items.find(row=>row.id===invitedId).actions.credentialLink,null);
   const switchRole=role=>db.prepare('UPDATE user_roles SET role_id=(SELECT id FROM roles WHERE key=?) WHERE user_id=?').run(role,invitedId);
   switchRole('admin');
   assert.ok((await consume()).status>=400,'community invitations cannot grant elevated roles');

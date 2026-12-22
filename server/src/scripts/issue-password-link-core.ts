@@ -12,6 +12,9 @@ export function issueOperatorPasswordLink(database:Database.Database,audit:Pick<
   if(!row||row.tenant_status!=='active'||(row.user_status!=='active'&&row.user_status!=='invited'))throw new Error('No active or invited user matched that workspace and email');
   const now=input.now??Date.now(),purpose:CredentialLinkPurpose=row.user_status==='invited'?'setup':'reset',lifetimeMs=purpose==='setup'?SETUP_LINK_TTL_MS:ADMIN_RESET_LINK_TTL_MS;
   return audit.transact(tx=>{
+    if(purpose==='setup'&&database.prepare(`SELECT 1 FROM community_registrations
+      WHERE tenant_id=? AND invited_user_id=? AND decision='approve'`).get(row.tenant_id,row.user_id))
+      throw new Error('Resend the community invitation from the Users review list');
     const link=issueCredentialLinkInTransaction(database,{tenantId:row.tenant_id,userId:row.user_id,purpose,issuedByUserId:null,issuedByService:'issue-password-link',lifetimeMs,appOrigin:input.appOrigin,now});
     tx.append({tenantId:row.tenant_id,action:'identity.credential_link_issued',actor:{type:'service',id:'issue-password-link',sessionId:null,ip:null,userAgent:null,authMethod:'system'},target:{type:'user',id:row.user_id},outcome:'success',context:{requestId:`issue-password-link:${link.id}`,traceId:null,source:'cli',occurredAtMs:now},metadata:{purpose}});
     return{purpose,url:link.url,expiresAt:new Date(link.expiresAt).toISOString(),userId:row.user_id,tenantId:row.tenant_id};

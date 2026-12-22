@@ -37,7 +37,7 @@ type Statement = Database.Statement<[TenantId, ...unknown[]], Row>;
 
 export interface AdminStatements {
   readonly getSettings: Statement; readonly updateSettings: Statement;
-  readonly listUsers: Statement; readonly getUser: Statement; readonly getUserByEmail: Statement; readonly insertUser: Statement; readonly updateUser: Statement; readonly deleteUser: Statement; readonly cancelUserCredentialLinks:Statement; readonly forceLogoutUserSessions:Statement;
+  readonly listUsers: Statement; readonly getUser: Statement; readonly communityInvite: Statement; readonly getUserByEmail: Statement; readonly insertUser: Statement; readonly updateUser: Statement; readonly deleteUser: Statement; readonly cancelUserCredentialLinks:Statement; readonly forceLogoutUserSessions:Statement;
   readonly listUserRoles: Statement; readonly listUserGroups: Statement; readonly roleId: Statement; readonly clearAssignableRoles: Statement; readonly assignRole: Statement;
   readonly listGroups: Statement; readonly getGroup: Statement; readonly insertGroup: Statement; readonly updateGroup: Statement; readonly deleteGroup: Statement; readonly updateGroupVersion:Statement; readonly addMember: Statement; readonly removeMember: Statement;
   readonly listModels: Statement; readonly getModel: Statement; readonly insertModel: Statement; readonly updateModel: Statement; readonly enableGroupModel: Statement; readonly disableGroupModel: Statement;
@@ -80,6 +80,7 @@ export function prepareAdminStatements(database: Database.Database): AdminStatem
             AND (g.id=q.group_value OR g.name=q.group_value COLLATE NOCASE)
         ))
       ORDER BY u.display_name,u.id`),
+    communityInvite:p("SELECT id FROM community_registrations WHERE tenant_id=? AND invited_user_id=? AND decision='approve'"),
     getUser:p(`SELECT id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at FROM users WHERE tenant_id=? AND id=? AND deleted_at IS NULL`),
     getUserByEmail:p(`SELECT id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at FROM users WHERE tenant_id=? AND email=?`),
     insertUser:p(`INSERT INTO users(tenant_id,id,email,display_name,status,locale,created_at,updated_at) VALUES(?, ?, ?, ?, 'invited',?, ?, ?) RETURNING id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at`),
@@ -893,7 +894,8 @@ function issueAdminCredentialLink(request:RouteRequest,deps:AdminAdapterDependen
   }else if(target.status==='active'){
     purpose='reset';lifetimeMs=ADMIN_RESET_LINK_TTL_MS;
   }else throw new AdminError(409,'Credential links are unavailable for this user','CONFLICT','password_link_unavailable');
-  const advertised=credentialLinkForAccount({userId:actorId,roles:roles(request)},{userId:targetId,roles:targetRoles,status:String(target.status)});
+  const advertised=credentialLinkForAccount({userId:actorId,roles:roles(request)},{userId:targetId,roles:targetRoles,status:String(target.status),
+    communityInvite:target.status==='invited'&&!!tenant.get(deps.statements.communityInvite,targetId)});
   if(advertised!==purpose)throw new AdminError(403,'You cannot issue a password link for this user',undefined,'password_link_refused');
   const link=issueCredentialLinkInTransaction(deps.database,{tenantId:tenant.tenantId,userId:targetId,purpose,issuedByUserId:actorId,lifetimeMs,appOrigin:deps.appOrigin,now:at});
   const receipt=tx.append({tenantId:tenant.tenantId,action:'identity.credential_link_issued',actor:{type:'user',id:actorId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:'user',id:targetId},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},metadata:{purpose}});
@@ -971,7 +973,8 @@ const iso=(value:unknown):string|null => typeof value==='number'&&Number.isFinit
 function user(request:RouteRequest,tenant:TenantDb,row:Row,statements:AdminStatements):Row{const targetRoles=tenantRoles(tenant.all(statements.listUserRoles,row.id).map(x=>String(x.key)));return {
   id:String(row.id),email:String(row.email),displayName:String(row.display_name),status:String(row.status),
   roles:targetRoles,groups:tenant.all(statements.listUserGroups,row.id).map(group=>({id:String(group.id),name:String(group.name)})),
-  actions:accountActions({userId:request.tenant!.principal.userId,roles:roles(request)},{userId:String(row.id),roles:targetRoles,status:String(row.status)}),
+  actions:accountActions({userId:request.tenant!.principal.userId,roles:roles(request)},{userId:String(row.id),roles:targetRoles,status:String(row.status),
+    communityInvite:row.status==='invited'&&!!tenant.get(statements.communityInvite,row.id)}),
   mfaEnabled:row.totp_enabled_at!==null&&row.totp_enabled_at!==undefined,
   locale:String(row.locale),version:Number(row.updated_at),lastActiveAt:iso(row.last_login_at),createdAt:iso(row.created_at),updatedAt:iso(row.updated_at),
 }}
