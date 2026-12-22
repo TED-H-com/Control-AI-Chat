@@ -1,0 +1,51 @@
+import {createHmac,randomUUID} from 'node:crypto';
+import type Database from 'better-sqlite3';
+import type {RouteRequest,RouteResult} from '../../routes/types.js';
+import {LOCALES} from '../../shared/api.js';
+import {normalizeEmail} from '../../lib/identity/password.js';
+
+const hour=3_600_000,day=24*hour;
+const headers={'Cache-Control':'no-store',Pragma:'no-cache'};
+
+// Target selection is controlled only by the operator. No client slug or tenant ID is accepted.
+export function registrationTarget(db:Database.Database):string|null{
+  const slug=process.env.COMMUNITY_TENANT_SLUG?.trim();
+  if(!slug)return null;
+  return db.prepare<[string],{id:string}>("SELECT id FROM tenants WHERE slug=? AND status='active'").get(slug)?.id??null;
+}
+
+export function communityRegistration(db:Database.Database,request:RouteRequest,at:number,pepper:string,apply:boolean):RouteResult{
+  const target=registrationTarget(db);
+  if(!apply)return {headers,body:{enabled:target!==null}};
+  const error=(status:number,code:string,message:string):RouteResult=>({status,headers,
+    body:{error:{code,message,requestId:request.requestId,retryable:status>=429}}});
+  if(!target)return error(503,'SERVICE_UNAVAILABLE','Registration is unavailable');
+  const input=request.body as Record<string,unknown>|null;
+  const email=typeof input?.email==='string'?normalizeEmail(input.email):'';
+  const name=typeof input?.displayName==='string'?input.displayName.normalize('NFC').trim():'';
+  const [local,domain]=email.split('@');
+  if(email.length>254||!local||!domain||local.length>64||local.startsWith('.')||local.endsWith('.')||local.includes('..')||
+    !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(email)||
+    !name||name.length>100||/[\p{Cc}\p{Cf}]/u.test(name))
+    return error(422,'VALIDATION_ERROR','Enter a name and a valid email address');
+  const locale=LOCALES.find(value=>value===input?.locale)??'en';
+  const ip=request.headers.get('X-Gateway-Client-IP')??'unknown';
+  const network=createHmac('sha256',pepper).update('community:'+ip).digest('hex');
+  return db.transaction(()=>{
+    // Bound work per submission. Count duplicates and existing accounts equally.
+    db.prepare('DELETE FROM registration_limits WHERE network_digest IN (SELECT network_digest FROM registration_limits WHERE expires_at<=? LIMIT 64)').run(at);
+    const allowed=db.prepare(`INSERT INTO registration_limits(network_digest,attempts,expires_at) VALUES(?,1,?)
+      ON CONFLICT(network_digest) DO UPDATE SET attempts=CASE WHEN expires_at<=? THEN 1 ELSE attempts+1 END,
+      expires_at=CASE WHEN expires_at<=? THEN excluded.expires_at ELSE expires_at END
+      WHERE expires_at<=? OR attempts<20 RETURNING attempts`).get(network,at+hour,at,at,at);
+    if(!allowed)return error(429,'RATE_LIMITED','Try again later');
+    db.prepare(`DELETE FROM community_registrations WHERE id IN (
+      SELECT id FROM community_registrations WHERE coalesce(reviewed_at,requested_at)<? LIMIT 64)`).run(at-30*day);
+    db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest)
+      SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM users WHERE tenant_id=? AND email=?)
+      AND NOT EXISTS(SELECT 1 FROM community_registrations WHERE tenant_id=? AND email=? AND reviewed_at>?)
+      ON CONFLICT(tenant_id,email) WHERE decision IS NULL DO NOTHING`)
+      .run(randomUUID(),target,email,name,locale,at,network,target,email,target,email,at-day);
+    return {status:202,headers,body:{accepted:true}};
+  }).immediate();
+}

@@ -1,0 +1,43 @@
+import {randomUUID} from 'node:crypto';
+import Database from 'better-sqlite3';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {runMigrations} from '../../lib/migrations/index.js';
+import {createIdentityService} from './service.js';
+import type {RouteRequest} from '../../routes/types.js';
+
+test('registration stays closed by default and limits duplicate submissions without changing the waiting applicant',async()=>{
+  const db=new Database(':memory:');db.pragma('foreign_keys=ON');runMigrations(db);
+  const id=randomUUID(),previous=process.env.COMMUNITY_TENANT_SLUG;
+  let now=1_800_000_000_000;
+  const identity=createIdentityService({database:db,appOrigin:'https://app.example.org',jwtSecret:'x'.repeat(48),
+    encryptionKey:{id:'one',key:Buffer.alloc(32)},recoveryPepper:'test',audit:{append(){}},now:()=>now});
+  const invoke=(body:unknown=null)=>identity.execute(body?'auth.communityApply':'auth.community',{
+    headers:new Headers(),params:{},query:{},rawBody:null,tenant:null,requestId:'reg',body
+  } satisfies RouteRequest);
+  try{
+    delete process.env.COMMUNITY_TENANT_SLUG;
+    db.prepare("INSERT INTO tenants(id,name,slug,status,created_at,updated_at) VALUES(?,'Team','team','active',?,?)").run(id,now,now);
+    assert.deepEqual((await invoke())?.body,{enabled:false});
+    process.env.COMMUNITY_TENANT_SLUG='team';
+    assert.deepEqual((await invoke())?.body,{enabled:true});
+    const input={email:'LIN+hello@Gmail.com',displayName:'Lin'};
+    const submit=await invoke(input);
+    assert.equal(submit?.status,202);
+    for(let i=0;i<19;i++)assert.deepEqual(await invoke({...input,displayName:'Another'}),submit);
+    assert.equal((await invoke(input))?.status,429);
+    assert.deepEqual(db.prepare('SELECT tenant_id,display_name,email FROM community_registrations').all(),
+      [{tenant_id:id,display_name:'Lin',email:'lin+hello@gmail.com'}]);
+    assert.equal(db.prepare('SELECT count(*) FROM users').pluck().get(),0);
+    now+=3_600_001;
+    assert.deepEqual(await invoke(input),submit);
+    for(const email of ['x@@mail.example','xx\r\nBcc: someone@other.test','a@b.com,d@e.net','ab..c@example.org']){
+      assert.equal((await invoke({email,displayName:'Imposter'}))?.status,422);
+    }
+    db.exec("UPDATE tenants SET status='suspended'");
+    assert.equal((await invoke(input))?.status,503);
+  }finally{
+    db.close();
+    if(previous===undefined)delete process.env.COMMUNITY_TENANT_SLUG;else process.env.COMMUNITY_TENANT_SLUG=previous;
+  }
+});

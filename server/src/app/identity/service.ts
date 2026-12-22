@@ -1,3 +1,4 @@
+import {communityRegistration} from './registration.js';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { RouteRequest, RouteResult } from '../../routes/types.js';
@@ -62,6 +63,7 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
  const tenant=(request:RouteRequest)=>{if(!request.tenant)throw new IdentityError('UNAUTHENTICATED','Authentication required');return request.tenant;};
  async function execute(operation:string,request:RouteRequest):Promise<RouteResult|null>{
   const input=json(request),at=clock();
+  if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,at,options.recoveryPepper,operation==='auth.communityApply');
   if(operation==='auth.passwordForgot'){
    if(typeof input.email!=='string'||!input.email.trim())return{status:202,headers:noStore,body:forgotAccepted};
    const submittedEmail=input.email,submittedSlug=typeof input.tenantSlug==='string'&&input.tenantSlug.trim()?input.tenantSlug.trim():null;

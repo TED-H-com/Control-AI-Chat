@@ -3,6 +3,8 @@ import type { RouteDefinition } from './definition.js';
 const T='tenant' as const, P='public' as const;
 const j='json' as const, n='none' as const;
 export const routeDefinitions:readonly RouteDefinition[] = [
+  {method:'GET',path:'/auth/community',operation:'auth.community',access:P,body:n},
+  {method:'POST',path:'/auth/community',operation:'auth.communityApply',access:P,body:j,success:202},
   {method:'POST',path:'/auth/login',operation:'auth.login',access:P,body:j},
   {method:'POST',path:'/auth/logout',operation:'auth.logout',access:T,body:j,success:204},
   {method:'POST',path:'/auth/refresh',operation:'auth.refresh',access:P,body:j},
