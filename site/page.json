@@ -28,8 +28,8 @@
       "zh": "一起使用 AI，權限與紀錄都清楚。"
     },
     "lede": {
-      "en": "Give employees browser chat and programs their own keys. Set model access, content checks and budgets on your server.",
-      "zh": "員工可用瀏覽器交談，程式可用專屬金鑰呼叫模型。模型權限、內容檢查與預算都由自己的伺服器管理。"
+      "en": "Use browser chat or give programs revocable keys for multi-turn conversations, SSE, client tools and project files.",
+      "zh": "可用瀏覽器交談，也可簽發能撤銷的程式金鑰，支援多輪對話、SSE 串流、用戶端工具與專案附件。"
     },
     "primary": {
       "href": {
@@ -140,8 +140,8 @@
           "zh": "預算控制"
         },
         "body": {
-          "en": "Reserve spend before a provider request and settle actual usage afterward, including when the browser closes.",
-          "zh": "在請求供應商之前保留費用，之後依實際用量結算，瀏覽器中途關閉也會處理。"
+          "en": "Delegated owners set daily or monthly call, token and cost limits in Settings. Compare local usage with provider statements.",
+          "zh": "獲授權的擁有者可在設定頁限制每日或每月的次數、Token 與費用，並核對供應商帳單。"
         }
       },
       {
@@ -232,14 +232,14 @@
       },
       {
         "title": {
-          "en": "List models with a program key",
-          "zh": "用程式金鑰列出模型"
+          "en": "List models and stream a reply",
+          "zh": "列出模型並串流回覆"
         },
         "body": {
-          "en": "After an operator assigns access, create a key in Settings. Set BASE to the app origin and PROGRAM_KEY to the token displayed once.",
-          "zh": "管理員授權後，在設定頁建立金鑰。將 BASE 設為應用程式網址，PROGRAM_KEY 設為只顯示一次的金鑰。"
+          "en": "Create a program key in Settings after an owner grants access. Set BASE and PROGRAM_KEY, then replace MODEL with a returned ID.",
+          "zh": "擁有者授權後，在設定建立程式金鑰。設定 BASE 與 PROGRAM_KEY，將 MODEL 換成查到的模型 ID。"
         },
-        "code": "curl -fsS \"$BASE/api/gateway/v1/models\" -H \"Authorization: Bearer $PROGRAM_KEY\""
+        "code": "curl -fsS \"$BASE/api/gateway/v1/models\" -H \"Authorization: Bearer $PROGRAM_KEY\"\ncurl -fsSN \"$BASE/api/gateway/v1/chat/completions\" \\\n  -H \"Authorization: Bearer $PROGRAM_KEY\" -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"stream\":true}'"
       }
     ]
   },
@@ -315,14 +315,14 @@
         "en": "Reviewed",
         "zh": "查核日期"
       },
-      "value": "2026-10-23"
+      "value": "2026-12-22"
     }
   ],
   "links": [
     {
       "href": {
         "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.md",
-        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.md"
+        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.zh-TW.md"
       },
       "label": {
         "en": "Privacy",
@@ -332,7 +332,7 @@
     {
       "href": {
         "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.md",
-        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.md"
+        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.zh-TW.md"
       },
       "label": {
         "en": "Security",
@@ -370,8 +370,8 @@
         "core": true,
         "lines": [
           {
-            "en": "Apply the grant policy and reserve budget",
-            "zh": "依授權檢查內容並預留預算"
+            "en": "Check policy, reserve budget and settle token usage",
+            "zh": "檢查政策、預留預算並結算 Token 用量"
           }
         ]
       },
@@ -409,8 +409,62 @@
         {
           "en": "Local test on 96,000 code points across 31 runs. Median normalization time fell from 21.58 ms to 11.04 ms.",
           "zh": "本機以 96,000 個碼點測量 31 次，正規化耗時中位數由 21.58 毫秒降至 11.04 毫秒。"
+        },
+        {
+          "en": "Plain stream tail, 96,000 mixed code points. Local median over 41 runs fell from 0.916 to 0.024 ms.",
+          "zh": "96,000 個混合碼點的純文字串流尾段處理，本機 41 次測量中位數由 0.916 降至 0.024 毫秒。"
         }
       ]
     }
+  },
+  "flow": {
+    "nav": {
+      "en": "Sample walkthrough",
+      "zh": "示範流程"
+    },
+    "kicker": {
+      "en": "Verified in a local test",
+      "zh": "已在本機測試"
+    },
+    "title": {
+      "en": "From a chat decision to its audit record",
+      "zh": "從聊天判定到稽核紀錄"
+    },
+    "intro": {
+      "en": "This local walkthrough uses synthetic requests and a simulated provider.",
+      "zh": "本機示範使用合成請求與模擬供應商。"
+    },
+    "steps": [
+      {
+        "title": {
+          "en": "An allowed message reaches the model",
+          "zh": "允許的訊息送達模型"
+        },
+        "body": {
+          "en": "A signed-in member sends a sample meeting request. The simulated model replies, and the workspace records the reported usage.",
+          "zh": "已登入的成員送出一則會議範例訊息。模擬模型回覆，工作空間記錄回報的用量。"
+        }
+      },
+      {
+        "title": {
+          "en": "A second message is stopped",
+          "zh": "第二則訊息被攔下"
+        },
+        "body": {
+          "en": "A workspace rule blocks the next sample message before it reaches the model. The member sees that the message was not sent.",
+          "zh": "工作空間規則在下一則範例訊息送往模型前將它攔下，成員會看到訊息未傳送的提示。"
+        }
+      },
+      {
+        "title": {
+          "en": "A reviewer follows the audit trail",
+          "zh": "法遵審核者追查稽核紀錄"
+        },
+        "body": {
+          "en": "A compliance reviewer can export the matching records. An ordinary workspace admin can view them but cannot export them.",
+          "zh": "法遵審核者可以匯出對應紀錄；一般工作空間管理員可以查看，但不能匯出。"
+        }
+      }
+    ]
   }
 }
