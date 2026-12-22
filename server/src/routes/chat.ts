@@ -1,30 +1,13 @@
 import { Hono } from 'hono';
 import { apiError, errorEnvelope } from '../lib/http/index.js';
-import { PINNABLE_PROVIDERS, type ApiError, type ChatInput, type ChatMode, type ChatRun, type EditResendInput, type GateAction, type GateDirection, type Message, type RegenerateInput, type StreamEvent, type UsageSummary } from '../shared/api.js';
+import { PINNABLE_PROVIDERS, type ChatInput, type ChatMode, type EditResendInput, type GateAction, type RegenerateInput, type StreamEvent } from '../shared/api.js';
 import { beginWarningConfirmation, resumeConfirmedRun, type ConfirmRunDependencies } from '../app/chat/confirm-run.js';
 import {chatErrorReason,governedPipelineError} from '../app/chat/pipeline-error.js';
 export {governedPipelineError} from '../app/chat/pipeline-error.js';
-import { planStreamRelease, StreamProtectionAccumulator, type StreamReplacement } from '../app/chat/stream-release.js';
 import type { RouteEnv } from './types.js';
 
-export interface ChatGateResult { readonly decisionId:string; readonly action:GateAction; readonly direction?:GateDirection; readonly protectedItemCount:number|null; readonly effectiveText:string; readonly replacements?:readonly StreamReplacement[]; readonly message:string; readonly confirmationToken?:string; readonly approvalId?:string; }
-export interface ChatReservation { readonly id:string; }
-export type ProviderChunk = {readonly type:'text';readonly text:string}|{readonly type:'reasoning';readonly text:string}|{readonly type:'usage';readonly inputTokens:number;readonly outputTokens:number;readonly costUsd:number};
-export interface ChatPipelineServices {
-  createRun(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,input:ChatInput|RegenerateInput|EditResendInput,mode:'create'|'regenerate'|'edit-resend',idempotency:{key:string;requestHash:string;method:string;path:string}):Promise<{run:ChatRun;assistant:Message;providerRequest:unknown;outboundText:string;replay?:boolean}>;
-  gate(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,input:{direction:GateDirection;text:string;runId:string},signal:AbortSignal):Promise<ChatGateResult>;
-  reserveBudget(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun):Promise<ChatReservation>;
-  heartbeatReservation?(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun,reservation:ChatReservation):Promise<void>;
-  dispatchStarted(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun,reservation:ChatReservation):Promise<void>;
-  streamProvider(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,request:unknown,authorized:{preflightDecisionId:string;reservationId:string;effectiveText:string},signal:AbortSignal):AsyncIterable<ProviderChunk>;
-  persistEvent(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,runId:string,eventId:number,event:StreamEvent):Promise<void>;
-  complete(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun,assistant:Message,text:string,usage:UsageSummary,reservation:ChatReservation,protectedItemCount:number):Promise<Message>;
-  fail(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun,reservation:ChatReservation|null,error:ApiError['error'],replay:{partialMessageId:string|null;gateNotice?:Extract<StreamEvent,{event:'gate.notice'}>['data']}):Promise<void>;
-  audit(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,run:ChatRun,outcome:'success'|'failure'|'denied',metadata:Readonly<Record<string,unknown>>):Promise<void>;
-  getRun(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,id:string):Promise<ChatRun|null>;
-  replay(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,id:string,after:number,signal:AbortSignal):AsyncIterable<{id:number;event:StreamEvent}>;
-  cancel(tenant:NonNullable<import('../lib/http/index.js').TenantContext>,id:string):Promise<'accepted'|'terminal'|'missing'>;
-}
+import { streamAuthorized,type ChatGateResult,type ChatPipelineServices,type ChatReservation } from '../app/chat/pipeline.js';
+export type { ChatPipelineServices,ChatGateResult,ChatReservation,ProviderChunk } from '../app/chat/pipeline.js';
 
 const encoder=new TextEncoder();
 function frame(id:number,event:StreamEvent):Uint8Array { return encoder.encode(`id: ${id}\nevent: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); }
@@ -108,38 +91,10 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
           reservation=await services.reserveBudget(tenant,prepared.run);
           await services.dispatchStarted(tenant,prepared.run,reservation);
           await emit({event:'run.status',data:{runId:prepared.run.id,status:'streaming'}}); await emit({event:'message.created',data:{runId:prepared.run.id,message:prepared.assistant}});
-          let rawTail=''; let text=''; let usage:UsageSummary|null=null; let index=0; let lastType:'text'|'reasoning'='text';const protection=new StreamProtectionAccumulator<ChatGateResult>();
-          const observeInbound=async(result:ChatGateResult,releasedCount:number):Promise<void>=>{
-            const notice=protection.observe(result,releasedCount);if(notice)await emitGateNotice(notice);
-          };
-          const emitDelta=async(kind:'text'|'reasoning',body:string):Promise<void>=>{await emit(kind==='text'
-            ?{event:'assistant.delta',data:{runId:prepared.run.id,messageId:prepared.assistant.id,index:index++,text:body}}
-            :{event:'reasoning.delta',data:{runId:prepared.run.id,messageId:prepared.assistant.id,index:index++,text:body,visibility:'user'}});};
-          for await (const chunk of services.streamProvider(tenant,prepared.providerRequest,{preflightDecisionId:pre.decisionId,reservationId:reservation.id,effectiveText:pre.effectiveText},abort.signal)) {
-            if(chunk.type==='usage') { usage={inputTokens:chunk.inputTokens,outputTokens:chunk.outputTokens,totalTokens:chunk.inputTokens+chunk.outputTokens,costUsd:chunk.costUsd,modelId:prepared.assistant.modelId!,provider:prepared.assistant.provider!,budgetWarnings:[]}; continue; }
-            // Reasoning and answer shared one holdback buffer, so a reasoning chunk followed by an
-            // answer chunk were concatenated and then cut by code-point count rather than at the
-            // seam between them. Every Grok reply in the product was stored, and shown, as its own
-            // chain-of-thought with the answer stuck on the end — xAI streams reasoning_content on
-            // every request — and the same was true of any OpenAI model emitting a summary. Drain
-            // the buffer at the boundary, and persist only what the model actually said.
-            if(chunk.type!==lastType&&rawTail){
-              const boundary=await services.gate(tenant,{direction:'inbound',text:rawTail,runId:prepared.run.id},abort.signal);
-              if(boundary.action==='block'||boundary.action==='require_approval'||boundary.action==='warn'){await observeInbound(boundary,0);throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}
-              const release=planStreamRelease(rawTail,boundary,true);await observeInbound(boundary,release.protectedItemCount);
-              if(release.displayText){if(lastType==='text')text+=release.displayText;delivered+=Array.from(release.displayText).length;await emitDelta(lastType,release.displayText);}
-              rawTail=release.rawTail;
-            }
-            rawTail+=chunk.text; lastType=chunk.type;
-            const scanned=await services.gate(tenant,{direction:'inbound',text:rawTail,runId:prepared.run.id},abort.signal);
-            if(scanned.action==='block'||scanned.action==='require_approval'||scanned.action==='warn'){await observeInbound(scanned,0);throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}
-            const release=planStreamRelease(rawTail,scanned);await observeInbound(scanned,release.protectedItemCount);if(release.displayText){if(chunk.type==='text')text+=release.displayText;delivered+=Array.from(release.displayText).length;await emitDelta(chunk.type,release.displayText);}rawTail=release.rawTail;
+          for await(const event of streamAuthorized(services,tenant,prepared,pre,reservation,abort.signal,false)){
+            if(event.event==='assistant.delta'||event.event==='reasoning.delta')for(const _ of event.data.text)delivered++;
+            await emit(event);
           }
-          if(!usage) throw new Error('Provider ended without usage');
-          const finalScan=await services.gate(tenant,{direction:'inbound',text:rawTail,runId:prepared.run.id},abort.signal);if(finalScan.action==='block'||finalScan.action==='require_approval'||finalScan.action==='warn'){await observeInbound(finalScan,0);throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}const release=planStreamRelease(rawTail,finalScan,true),tail=release.displayText;await observeInbound(finalScan,release.protectedItemCount);if(lastType==='text')text+=tail;
-          const completed=await services.complete(tenant,prepared.run,prepared.assistant,text,usage,reservation,protection.protectedItemCount); await services.audit(tenant,prepared.run,'success',{inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,costUsdMicros:Math.round(usage.costUsd*1_000_000)});
-          if(tail)await emitDelta(lastType,tail);
-          await emit({event:'usage.summary',data:{runId:prepared.run.id,usage}}); await emit({event:'run.completed',data:{runId:prepared.run.id,conversationId:prepared.run.conversationId,message:completed,usage}});
         } catch(error) {
           const cancelled=abort.signal.aborted; const api=governedPipelineError(error,tenant.requestId,cancelled,requestMode);
           await services.fail(tenant,prepared.run,reservation,api,{partialMessageId:prepared.assistant.id});

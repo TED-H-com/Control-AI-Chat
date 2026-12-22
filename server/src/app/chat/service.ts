@@ -18,7 +18,7 @@ import type { ApiError, ChatInput, ChatRun, EditResendInput, GateAction, Message
 import type { TenantId } from '../../shared/types.js';
 import { forTenant, type TenantDb } from '../../lib/db.js';
 import type { TenantContext } from '../../lib/http/index.js';
-import type { ChatGateResult, ChatPipelineServices, ChatReservation, ProviderChunk } from '../../routes/chat.js';
+import type { ChatGateResult, ChatPipelineServices, ChatReservation, ProviderChunk } from './pipeline.js';
 import type { WarnedRunPipeline } from './confirm-run.js';
 import { protectedContentDigest, protectedIdempotencyDigest, sealApprovalEnvelope } from './approval-envelope.js';
 import { assembleAuthorizedProviderContext } from './attachment-context.js';
