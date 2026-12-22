@@ -379,14 +379,19 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         permit(request,'member.invite');
         const tenant=db(request),at=now();
         if(registrationTarget(deps.database)!==tenant.tenantId)return {body:{items:[]}};
-        const items=tenant.all(deps.database.prepare<[TenantId,number,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
+        const cursor=request.query.cursor;
+        const match=cursor===undefined?null:/^(\d{1,15})\.([a-f0-9-]{36})$/u.exec(cursor);
+        if(cursor!==undefined&&!match)throw new AdminError(422,'Invalid review cursor');
+        const items=tenant.all(deps.database.prepare<[TenantId,number,string,number,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
           a.requested_at requestedAt,a.decision IS NOT NULL AS retry FROM community_registrations a
-          WHERE a.tenant_id=? AND a.decision IS NOT 'reject' AND ((a.decision IS NULL AND a.requested_at>?) OR
+          WHERE a.tenant_id=? AND (a.requested_at,a.id)>(?,?) AND a.decision IS NOT 'reject' AND ((a.decision IS NULL AND a.requested_at>?) OR
             (a.decision='approve' AND a.delivery_until<=? AND EXISTS(SELECT 1 FROM users u
               WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
               AND u.status='invited' AND u.deleted_at IS NULL)))
-          ORDER BY a.requested_at,a.id LIMIT 100`),at-APPLICATION_TTL_MS,at);
-        return {headers:{'Cache-Control':'no-store'},body:{enabled:true,mailConfigured:!!deps.mailer,items}};
+          ORDER BY a.requested_at,a.id LIMIT 101`),match?Number(match[1]):-1,match?.[2]??'',at-APPLICATION_TTL_MS,at);
+        const last=items[99];
+        const nextCursor=items.length>100&&last?String(last.requestedAt)+'.'+String(last.id):null;
+        return {headers:{'Cache-Control':'no-store'},body:{enabled:true,mailConfigured:!!deps.mailer,items:items.slice(0,100),nextCursor}};
       }
       if(operation==='admin.registrations.decide'){
         permit(request,'member.invite');

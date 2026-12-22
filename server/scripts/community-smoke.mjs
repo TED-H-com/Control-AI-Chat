@@ -77,6 +77,30 @@ try{
   assert.equal(ready.status,0,ready.stderr||ready.stdout);
   assert.doesNotMatch(ready.stdout,/fixture-default|fixture-community-model/);
   assert.ok(!probe.stdout.includes(email));
+  // Identical timestamps force the UUID tie-breaker across a page of older failed deliveries.
+  const older=pending[0].requestedAt-1000;
+  const user=db.prepare(`INSERT INTO users(id,tenant_id,email,display_name,status,locale,created_at,updated_at)
+    VALUES(?,?,?,'Retry','invited','en',?,?)`);
+  const application=db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,
+    network_digest,decision,reviewer_id,reviewed_at,invited_user_id) VALUES(?,?,?,'Retry','en',?,'fixture','approve',?,?,?)`);
+  const reviewer=db.prepare('SELECT id FROM users WHERE email=?').pluck().get(ownerEmail);
+  db.transaction(()=>{
+    for(let i=0;i<101;i++){
+      const address='retry'+i+'@example.org',id=randomUUID();
+      user.run(id,tenantId,address,older,older);
+      application.run(randomUUID(),tenantId,address,older,reviewer,older,id);
+    }
+  })();
+  const first=await (await api('admin/registrations',null,owner)).json();
+  assert.equal(first.items.length,100);
+  assert.ok(first.nextCursor);
+  const rest=await (await api('admin/registrations?cursor='+encodeURIComponent(first.nextCursor),null,owner)).json();
+  assert.equal(rest.nextCursor,null);
+  assert.equal(rest.items[1].email,email);
+  assert.equal(new Set([...first.items,...rest.items].map(row=>row.id)).size,102);
+  assert.equal((await api('admin/registrations?cursor=bad',null,owner)).status,422);
+  db.prepare("DELETE FROM community_registrations WHERE network_digest='fixture'").run();
+  db.prepare("DELETE FROM users WHERE display_name='Retry'").run();
   const path='admin/registrations/'+pending[0].id+'/decision';
   const decide=()=>api(path,{decision:'approve',role:'owner'},owner);
   assert.equal((await decide()).status,503);
