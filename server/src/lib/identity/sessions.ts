@@ -7,7 +7,6 @@ import { IdentityError, type AccessTokenClaims } from './types.js';
 
 interface SessionRow {id:string;tenant_id:string;user_id:string;token_hash:string;jwt_id:string;auth_method:'password'|'mfa';expires_at:number;revoked_at:number|null}
 const byRefresh = (db:Database.Database)=>db.prepare<[TenantId,string],SessionRow>('SELECT id,tenant_id,user_id,token_hash,jwt_id,auth_method,expires_at,revoked_at FROM sessions WHERE tenant_id = ? AND token_hash = ?');
-const activeById = (db:Database.Database)=>db.prepare<[TenantId,string],SessionRow>('SELECT id,tenant_id,user_id,token_hash,jwt_id,auth_method,expires_at,revoked_at FROM sessions WHERE tenant_id = ? AND id = ?');
 export interface CreatedSession {id:string;refreshToken:string;accessToken:string;accessExpiresAt:number}
 /**
  * Refresh happens before the caller has a verifiable tenant: the access token has expired by
@@ -36,5 +35,14 @@ export function rotateRefresh(db:Database.Database,tenantId:TenantId,refreshToke
   const next=randomOpaqueToken();const result=tenantDb.run(db.prepare<[TenantId,string,string,number,string]>('WITH tenant_scope(id) AS (VALUES (?)) UPDATE sessions SET token_hash = ?, last_seen_at = ?, jwt_id = ? WHERE tenant_id = (SELECT id FROM tenant_scope) AND id = ? AND revoked_at IS NULL') as Database.Statement<[TenantId,...unknown[]]>,digestToken(next),now,randomUUID(),row.id);
   if(result.changes!==1)throw new IdentityError('SESSION_EXPIRED','Refresh session expired');const access=issueAccessToken({...input,tenantId,sessionId:row.id,now:accessNow,ttlSeconds:Math.min(input.ttlSeconds??600,maxAccessTtl)},input.jwtSecret);return{id:row.id,refreshToken:next,accessToken:access.token,accessExpiresAt:access.claims.exp};
 }
-export function authorizeAccess(db:Database.Database,token:string,secret:string):AccessTokenClaims {const claims=verifyAccessToken(token,secret);const tenantId=claims.tid as TenantId;const row=forTenant({tenantId}).get(activeById(db),claims.sid);if(!row||row.user_id!==claims.sub||row.revoked_at!==null||row.expires_at<=Date.now())throw new IdentityError('SESSION_EXPIRED','Session revoked or expired');return claims;}
+export function isSessionLive(db:Database.Database,actor:{tenantId:TenantId;userId:string;sessionId:string},at:number):boolean {
+  const live=db.prepare<[TenantId,string,string,number]>('SELECT 1 FROM sessions WHERE tenant_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?');
+  return Boolean(forTenant({tenantId:actor.tenantId}).get(live,actor.userId,actor.sessionId,at));
+}
+export function authorizeAccess(db:Database.Database,token:string,secret:string):AccessTokenClaims {
+  const claims=verifyAccessToken(token,secret);
+  if(!isSessionLive(db,{tenantId:claims.tid as TenantId,userId:claims.sub,sessionId:claims.sid},Date.now()))
+    throw new IdentityError('SESSION_EXPIRED','Session revoked or expired');
+  return claims;
+}
 export function revokeSession(db:Database.Database,tenantId:TenantId,sessionId:string,reason:string,now=Date.now()):boolean {const stmt=db.prepare<[TenantId,number,string,string]>('WITH tenant_scope(id) AS (VALUES (?)) UPDATE sessions SET revoked_at = ?, revoke_reason = ? WHERE tenant_id = (SELECT id FROM tenant_scope) AND id = ? AND revoked_at IS NULL') as Database.Statement<[TenantId,...unknown[]]>;return forTenant({tenantId}).run(stmt,now,reason,sessionId).changes===1;}

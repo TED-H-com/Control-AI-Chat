@@ -57,7 +57,8 @@ export function consumeCredentialLinkInTransaction(database:Database.Database,ro
   const changed=database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET password_hash=?,failed_login_count=0,locked_until=NULL,updated_at=?
     WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND status='active' AND deleted_at IS NULL`).run(row.tenant_id,passwordHash,now,row.user_id);
   if(changed.changes!==1)throw new Error('credential_link_state_changed');
+  database.prepare('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?').run(row.tenant_id,row.user_id);
   const sessions=database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE sessions SET revoked_at=?,revoke_reason='password_reset'
-    WHERE tenant_id=(SELECT id FROM tenant_scope) AND user_id=? AND revoked_at IS NULL`).run(row.tenant_id,now,row.user_id);
+    WHERE tenant_id=(SELECT id FROM tenant_scope) AND user_id=? AND revoked_at IS NULL AND expires_at>?`).run(row.tenant_id,now,row.user_id,now);
   return{sessionsRevoked:sessions.changes};
 }

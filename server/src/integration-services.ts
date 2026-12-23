@@ -1,12 +1,12 @@
 import { createDurableMutationIdempotency } from './app/idempotency/mutation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { RouteRequest, RouteResult, ApiRouteServices } from './routes/index.js';
-import type { AvailableAssistant, AvailableModel, Model, RequestPrincipal, Permission, Provider } from './shared/api.js';
-import { TENANT_PERMISSIONS, fromStorageKey } from './shared/permissions.js';
+import type { AvailableAssistant, AvailableModel, Model, RequestPrincipal, Provider } from './shared/api.js';
+import { accountPrincipal } from './lib/identity/principal.js';
 import type { TenantId } from './shared/types.js';
 import { db } from './lib/db.js';
 import { config } from './config.js';
-import { authorizeAccess } from './lib/identity/sessions.js';
+import { authorizeAccess, isSessionLive } from './lib/identity/sessions.js';
 import {assertStoredKeyCoverage} from './lib/crypto/key-coverage.js';
 import { createAuditService, createTenantRetentionPolicy, type AuditService, type AuditTransaction } from './lib/audit/index.js';
 import type { AuditAction } from './lib/audit/audit-actions.js';
@@ -31,7 +31,6 @@ import { DefaultGateEngine, deterministicDetectors, StatelessGateVault } from '.
 import { ProviderRegistry, PROVIDERS } from './lib/providers/registry.js';
 import { clearTenantProviderCredential, deriveProviderCredentialKey, setTenantProviderCredential, TenantProviderRegistry } from './lib/providers/tenant-registry.js';
 import { supportsReasoningEffort } from './lib/providers/reasoning-capability.js';
-import type { Role } from './shared/api.js';
 import { resolveEffectiveModels } from './lib/governance/modelAccess.js';
 import { draftAssistantFromUrl } from './app/assistants/draft-from-url.js';
 import { createAssistantDraftAdapter } from './app/assistants/draft-from-url-route.js';
@@ -40,7 +39,6 @@ import { validateProviderBaseUrl } from './lib/net/safe-fetch.js';
 import { resolvePolicy } from './lib/gate/resolve-policy.js';
 import { createDiskBlobStore } from './app/files/storage.js';
 
-const permissions=TENANT_PERMISSIONS;
 const key = (label:string):Buffer => createHash('sha256').update(`${label}:${config.auditKey}`).digest();
 const providerCredentialKeys=new Map<number,Uint8Array>(Object.entries(config.providerCredentialPreviousKeys).map(([version,root])=>[Number(version),deriveProviderCredentialKey(root,Number(version))]));
 providerCredentialKeys.set(config.providerCredentialKeyVersion,deriveProviderCredentialKey(config.providerCredentialKey,config.providerCredentialKeyVersion));
@@ -51,17 +49,10 @@ export const audit = createAuditService({database:db,ipHmacKey:key('ip'),transcr
 
 function body(request:RouteRequest):Record<string,unknown> { return typeof request.body==='object'&&request.body!==null ? request.body as Record<string,unknown> : {}; }
 export function principal(userId:string,tenantId:string,sessionId:string):RequestPrincipal|null {
-  const account=db.prepare<[string,string],{user_status:string;tenant_status:string}>('SELECT u.status user_status,t.status tenant_status FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=? AND u.id=? AND u.deleted_at IS NULL').get(tenantId,userId);
-  if(!account||account.user_status!=='active'||account.tenant_status!=='active')return null;
-  const rows=db.prepare<[string,string],{role:string;permission_key:string|null}>(`SELECT r.key role,rp.permission_key FROM user_roles ur JOIN roles r ON r.id=ur.role_id LEFT JOIN role_permissions rp ON rp.role_id=r.id WHERE ur.tenant_id=? AND ur.user_id=?`).all(tenantId,userId);
-  const roles=[...new Set(rows.map(row=>row.role).filter((role):role is Role=>['owner','admin','compliance','member'].includes(role)))];
-  if(!roles.length)return null;
-  const currentPermissions=new Set(rows.map(row=>row.permission_key?fromStorageKey(row.permission_key):null).filter((value):value is Permission=>value!==null&&permissions.includes(value)));
-  return {userId,tenantId:tenantId as TenantId,membershipId:userId,sessionId,roles,permissions:currentPermissions};
+  return accountPrincipal(db,userId,tenantId,sessionId);
 }
-const liveSession=db.prepare('SELECT 1 FROM sessions WHERE tenant_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?');
 export function sessionActive(tenantId:TenantId,userId:string,sessionId:string,at:number):boolean {
-  return Boolean(liveSession.get(tenantId,userId,sessionId,at));
+  return isSessionLive(db,{tenantId,userId,sessionId},at);
 }
 export function resolvePrincipal(cookie:string|undefined):RequestPrincipal|null {
   if (!cookie) return null;

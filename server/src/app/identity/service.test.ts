@@ -195,9 +195,11 @@ test('password change stores the caller identity, request context and session-re
 });
 
 test('wrong current password stores no password-changed row',async()=>{
- const db=fixture(),tenant='11111111-1111-4111-8111-111111111111' as TenantId,user='22222222-2222-4222-8222-222222222222',sessionId='33333333-3333-4333-8333-333333333333';
+ const db=fixture(),tenant='11111111-1111-4111-8111-111111111111' as TenantId,user='22222222-2222-4222-8222-222222222222';
  seedTenant(db,tenant,'acme');
  db.prepare('INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,email_verified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(user,tenant,'a@acme.test','A',await hashPassword('current password'),'active',1,1,1);
+ assignRole(db,tenant,user,'member');
+ const sessionId=createSession(db,{tenantId:tenant,userId:user,sessionId:crypto.randomUUID(),role:'member',authMethods:['password'],mfa:true,sessionVersion:1,authMethod:'password',jwtSecret:crypto.randomUUID()}).id;
  const identity=auditedService(db),makeRequest=(currentPassword:string)=>authenticatedRequest(tenant,user,sessionId,`request-${currentPassword}`,{currentPassword,newPassword:'new password'});
  await identity.execute('auth.passwordChange',makeRequest('current password'));
  await assert.rejects(identity.execute('auth.passwordChange',makeRequest('wrong password')),/Current password is invalid/u);
