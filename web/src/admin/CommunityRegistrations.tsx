@@ -6,9 +6,30 @@ import {formatAdminDate,InlineError} from './components.js';
 
 interface Application {id:string;displayName:string;email:string;requestedAt:number;retry:number}
 
+export function createRegistrationWrites(){
+  const writes=new Map<string,ReturnType<typeof createAdminWrite>>(),pending=new Map<string,Promise<unknown>>();
+  return {
+    refresh(items:readonly Pick<Application,'id'|'retry'>[]){
+      for(const row of items)if(row.retry&&!pending.has(row.id))writes.delete(row.id);
+    },
+    decide(id:string,decision:'approve'|'reject'){
+      const active=pending.get(id);
+      if(active)return active;
+      const write=writes.get(id)??createAdminWrite();
+      writes.set(id,write);
+      const request=write(`/admin/registrations/${encodeURIComponent(id)}/decision`,'POST',{decision})
+        .then(()=>{writes.delete(id)})
+        .catch(error=>{if(error instanceof ApiClientError)writes.delete(id);throw error})
+        .finally(()=>pending.delete(id));
+      pending.set(id,request);
+      return request;
+    }
+  };
+}
+
 export function CommunityRegistrations({timeZone,onChanged}:{timeZone:string;onChanged:()=>Promise<void>}){
   const {t,locale}=useI18n();
-  const [write,setWrite]=useState(createAdminWrite);
+  const [writes]=useState(createRegistrationWrites);
   const [enabled,setEnabled]=useState(false),[mail,setMail]=useState(false);
   const [items,setItems]=useState<Application[]>([]);
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[result,setResult]=useState('');
@@ -18,10 +39,11 @@ export function CommunityRegistrations({timeZone,onChanged}:{timeZone:string;onC
     try{
       const response=await adminGet<{items:Application[];enabled:boolean;mailConfigured:boolean;nextCursor?:string|null}>(
         '/admin/registrations',cursor?new URLSearchParams({cursor}):undefined);
+      writes.refresh(response.items);
       setHistory(stack);setNext(response.nextCursor??null);
       setEnabled(response.enabled);setMail(response.mailConfigured);setItems(response.items);
     }catch{setError(t('community.loadError'))}
-  },[t]);
+  },[t,writes]);
   useEffect(()=>{void load()},[load]);
   async function navigate(stack:string[]){
     if(busy)return;
@@ -32,12 +54,10 @@ export function CommunityRegistrations({timeZone,onChanged}:{timeZone:string;onC
     if(busy)return;
     setBusy(true);setError('');setResult('');
     try{
-      await write(`/admin/registrations/${encodeURIComponent(id)}/decision`,'POST',{decision});
+      await writes.decide(id,decision);
       setResult(decision==='approve'?t('community.sent'):t('community.rejected'));
       await onChanged();
-    }catch(caught){
-      // Retain the intent after a lost response. A confirmed failed delivery needs a fresh dispatch.
-      if(caught instanceof ApiClientError&&caught.status===503)setWrite(()=>createAdminWrite());
+    }catch{
       setError(t('community.reviewError'));
     }finally{await load(history);setBusy(false)}
   }
