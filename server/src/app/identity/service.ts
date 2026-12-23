@@ -72,7 +72,8 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
  async function execute(operation:string,request:RouteRequest):Promise<RouteResult|null>{
   const input=json(request),at=clock();
   if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,at,options.recoveryPepper,operation==='auth.communityApply',
-    (tenantId,id)=>httpAudit(request,tenantId,'auth.registration_submitted',null,id));
+    (tenantId,id)=>options.audit.append({tenantId,action:'auth.registration_submitted',actorUserId:null,actorSessionId:null,
+      requestId:request.requestId,targetId:id,clientIp:null,userAgent:null,metadata:{}}));
   if(operation==='auth.passwordForgot'){
    if(typeof input.email!=='string'||!input.email.trim())return{status:202,headers:noStore,body:forgotAccepted};
    const submittedEmail=input.email,submittedSlug=typeof input.tenantSlug==='string'&&input.tenantSlug.trim()?input.tenantSlug.trim():null;
