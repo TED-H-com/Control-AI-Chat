@@ -145,7 +145,8 @@ compose_project_marker_count=0
 [ ! -L "$env_file" ] || die '.env must be a regular file, not a symbolic link'
 [ ! -e "$env_file" ] || [ -f "$env_file" ] || die '.env must be a regular file'
 if [ -e "$env_file" ]; then
-  [ -r "$env_file" ] || die '.env exists but is not readable'
+  [ -r "$env_file" ] ||
+    die '.env exists but is not readable by this account; run the installer as the account that owns the deployment, or with sudo if it was installed with sudo'
   compose_controls=$(grep -E '^[[:space:]]*(export[[:space:]]+)?COMPOSE_[A-Z0-9_]+[[:space:]]*[:=]' "$env_file" || true)
   noncanonical_compose_controls=$(printf '%s\n' "$compose_controls" |
     grep -Ev "^(COMPOSE_FILE=$cloudflare_compose_files|COMPOSE_PROJECT_NAME=[a-z0-9][a-z0-9_-]*)$" || true)
@@ -248,13 +249,24 @@ fi
 docker compose version >/dev/null 2>&1 || die 'preflight: the Docker Compose plugin is not available'
 command -v openssl >/dev/null 2>&1 || die 'preflight: openssl is not installed'
 
+# Git refuses a checkout owned by another account, and under sudo it compares the owner with
+# SUDO_UID. As root, trust only this checkout, whose code this run already executes.
+checkout_git() {
+  if [ "$(id -u)" = 0 ]; then
+    git -c safe.directory="$repo_dir" -C "$repo_dir" "$@"
+  else
+    git -C "$repo_dir" "$@"
+  fi
+}
+
 require_clean_git_source() {
   local source_status
   [ ! -e "$repo_dir/.git" ] || command -v git >/dev/null 2>&1 ||
     die 'preflight: git is required to verify this deployment checkout'
   if [ -e "$repo_dir/.git" ]; then
-    source_status=$(git -C "$repo_dir" status --porcelain --untracked-files=all 2>/dev/null) ||
-      die 'preflight: could not inspect the deployment checkout state'
+    # Keep Git's own message, such as dubious ownership, visible.
+    source_status=$(checkout_git status --porcelain --untracked-files=all) ||
+      die 'preflight: could not inspect the deployment checkout state; run the installer as the account that owns the checkout, or with sudo'
     [ -z "$source_status" ] ||
       die 'preflight: the Git deployment checkout has tracked or untracked changes; build only an exact reviewed commit or use its history-free source archive'
   fi
@@ -530,9 +542,18 @@ release_version=$(tr -d '[:space:]' < "$repo_dir/VERSION" 2>/dev/null) ||
   die 'build: VERSION must contain one semantic version'
 vcs_ref=v$release_version
 if [ -e "$repo_dir/.git" ] && command -v git >/dev/null 2>&1; then
-  vcs_ref=$(git -C "$repo_dir" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
+  vcs_ref=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
     die 'build: this Git checkout does not have a resolvable HEAD commit'
 fi
+# Caddy reads its bind-mounted Caddyfile as root inside the container. With userns-remap or
+# rootless Docker, that root cannot override the mode of a host file owned by an account outside
+# its user namespace, so a checkout made under umask 077 or 027 would stop Caddy from starting.
+# The tracked Caddyfiles contain no secrets.
+caddyfile=infra/Caddyfile
+[ "$cloudflare_tunnel" -eq 0 ] || caddyfile=infra/Caddyfile.cloudflare-tunnel
+[ -f "$repo_dir/$caddyfile" ] && [ ! -L "$repo_dir/$caddyfile" ] ||
+  die "start: $caddyfile is missing or is not a regular file"
+chmod 644 "$repo_dir/$caddyfile" || die "start: could not set mode 644 on $caddyfile for Caddy"
 APP_VERSION=$release_version VCS_REF=$vcs_ref docker compose build || die 'build: docker compose build failed'
 docker compose up -d --no-build || die 'start: docker compose up failed'
 

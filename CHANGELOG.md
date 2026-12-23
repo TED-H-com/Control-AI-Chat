@@ -5,12 +5,38 @@ use ISO 8601.
 
 ## [Unreleased]
 
+### Added
+
+- A first-install section in `README.zh-TW.md` for Traditional Chinese readers. It links to the
+  English deployment guide and acceptance gates for every step it summarizes.
+
 ### Fixed
 
 - Suspending or deprovisioning an account and changing MFA permanently revoke
   all its program keys. Reactivation also clears keys left by earlier suspensions.
 - The audit log now records program key creation and revocation, gateway settings
   saved through the management API, and community application submissions and rejections.
+- Caddy could keep restarting with `open /etc/caddy/Caddyfile: permission denied` when the checkout
+  was made under `umask 077` or `027` and Docker used `userns-remap`, or ran rootless under an
+  account that does not own the checkout.
+  `install.sh` and `scripts/compose.sh` now set the selected Caddyfile, which holds no secrets, to
+  mode 644.
+- As root, `install.sh`, `scripts/compose.sh` and `scripts/verify-install.sh` stopped with
+  `could not inspect the deployment checkout state` when another account owned the checkout, for
+  example after `su -`. They now trust only the deployment directory for their Git commands. A
+  non-root account now sees Git's own ownership message, and a `.env` it cannot read, such as one
+  written under `sudo`, stops the scripts with `.env is not readable by this account` instead of a
+  misleading parse error.
+- The documented backup now sets `umask 077`, so `data.tar.gz` and `SHA256SUMS` are created mode
+  600. The restore procedure now explains a staged `deployment.env` that is not mode 600 instead of
+  stopping without a message. [Accounts and file modes](docs/DEPLOY.md#accounts-and-file-modes)
+  states which accounts, umasks and Docker modes are supported.
+- `scripts/clean-install-e2e.sh` sets its TLS proxy's Caddyfile to mode 644, so the proxy starts
+  under a restrictive umask, and its backup step checks that the archive is mode 600.
+- `scripts/verify-install.sh` runs `scripts/smoke.sh` through `bash`, and `scripts/test-install.sh`
+  copies its scripts with mode 755, so missing execute bits no longer cause `Permission denied`.
+  The archive-based acceptance and rotation rehearsals check the execute bit on each documented
+  entry point they use.
 
 ## [1.0.1] - 2026-12-23
 

@@ -150,7 +150,9 @@ existing_image=$(docker image ls -q "${compose_project}-app:latest") || die 'cou
 step 2 'Archive the committed revision and run the real Tunnel-mode installer'
 git -C "$repo_dir" archive --format=tar "$final_revision" | tar -xf - -C "$deployment_dir"
 [ ! -e "$deployment_dir/.git" ] || die 'release archive unexpectedly contains Git history'
-[ -x "$deployment_dir/install.sh" ] || die 'release archive lost installer execute permission'
+for entry_point in install.sh scripts/compose.sh; do
+  [ -x "$deployment_dir/$entry_point" ] || die "release archive lost execute permission on $entry_point"
+done
 validate_project
 started=1 # Arm teardown before the installer can create even a partial deployment.
 if ! (cd "$deployment_dir" && COMPOSE_PROJECT_NAME=$compose_project ./install.sh \

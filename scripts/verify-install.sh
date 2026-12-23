@@ -14,6 +14,15 @@ usage() {
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$1"; }
+# Git refuses a checkout owned by another account, and under sudo it compares the owner with
+# SUDO_UID. As root, trust only this checkout, whose code this run already executes.
+checkout_git() {
+  if [ "$(id -u)" = 0 ]; then
+    git -c safe.directory="$repo_dir" -C "$repo_dir" "$@"
+  else
+    git -C "$repo_dir" "$@"
+  fi
+}
 cleanup() {
   unset admin_password login_payload 2>/dev/null || true
   if [ -n "${tmp_dir:-}" ]; then
@@ -71,6 +80,8 @@ pass 'host time is synchronized'
 [ -f "$repo_dir/.env" ] || die 'run this command from an installed deployment checkout containing .env'
 [ ! -L "$repo_dir/.env" ] || die '.env must be a regular file, not a symbolic link'
 [ "$(stat -c '%a' "$repo_dir/.env")" = 600 ] || die '.env must have mode 600'
+[ -r "$repo_dir/.env" ] ||
+  die '.env is not readable by this account; run the verifier as the account that owns the deployment, or with sudo if it was installed with sudo'
 pass '.env is mode 600'
 compose_controls=$(grep -E '^[[:space:]]*(export[[:space:]]+)?COMPOSE_[A-Z0-9_]+[[:space:]]*[:=]' "$repo_dir/.env" || true)
 noncanonical_compose_controls=$(printf '%s\n' "$compose_controls" |
@@ -106,7 +117,7 @@ trap cleanup EXIT
 
 smoke_args=()
 if [ "$insecure" -eq 1 ]; then smoke_args+=(--insecure); fi
-"$repo_dir/scripts/smoke.sh" "${smoke_args[@]}" "$base"
+bash "$repo_dir/scripts/smoke.sh" "${smoke_args[@]}" "$base"
 
 cd "$repo_dir"
 expected_migrations=$(find server/src/lib/migrations -maxdepth 1 -type f -name '[0-9][0-9][0-9]_*.ts' ! -name '*.test.ts' | wc -l)
@@ -210,10 +221,11 @@ image_revision=$(docker image inspect --format '{{ index .Config.Labels "org.ope
 expected_revision=v$expected_version
 if [ -e "$repo_dir/.git" ]; then
   command -v git >/dev/null 2>&1 || die 'git is required to verify this checkout image revision'
-  source_status=$(git -C "$repo_dir" status --porcelain --untracked-files=all 2>/dev/null) ||
-    die 'could not inspect the deployment checkout state'
+  # Keep Git's own message, such as dubious ownership, visible.
+  source_status=$(checkout_git status --porcelain --untracked-files=all) ||
+    die 'could not inspect the deployment checkout state; run the verifier as the account that owns the checkout, or with sudo'
   [ -z "$source_status" ] || die 'deployment checkout has tracked or untracked changes and cannot prove image provenance'
-  expected_revision=$(git -C "$repo_dir" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
+  expected_revision=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
     die 'could not resolve the checkout revision for image verification'
   [[ "$expected_revision" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die 'checkout revision is not a full Git object identity'
 fi
