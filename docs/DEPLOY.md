@@ -248,6 +248,11 @@ inside its disposable Compose project. It refuses tracked changes and removes it
 containers and three project volumes; do not aim it at an existing deployment or a host whose
 loopback ports conflict.
 
+`scripts/test-image-umask.sh` copies the tracked working files, including uncommitted edits,
+under `umask 077`. It builds and starts the app in a disposable Compose project, checks database
+health and the release version, verifies access to `/app` as `node`, and fetches `/login` and
+`/favicon.svg`. It publishes no host ports.
+
 Maintainers can also run `scripts/rotation-rehearsal.sh` for a destructive-but-disposable
 rehearsal of provider credential-key rotation from committed `HEAD`, including the early-removal
 refusal, the recovery from it, and a clean startup once the rotation has actually run.
@@ -271,6 +276,14 @@ application origin. While signed in, verify the following and record only the ou
 Record the revision, UTC verification time, and outcome for each gate. Keep unfinished checks
 marked unverified. Never disable MFA for acceptance or copy passwords, second factors, session
 cookies, or challenge tickets into the hand-off.
+
+## Troubleshooting a restarting app container
+
+If the container keeps restarting and the application log shows `ERR_INVALID_PACKAGE_CONFIG`
+with `permission denied` on `/app/server/package.json`, check whether the checkout was created
+with a restrictive umask such as `077` or `027`. Install 1.0.1 or later. With 1.0.0, the source
+files must be readable by others and the source directories traversable by others before
+the build. Keep `.env` at mode 600.
 
 ## Lost access
 
@@ -310,6 +323,12 @@ scripts/verify-install.sh https://<app-domain> <owner-email>
 ```
 
 Database migrations run at application boot. Applied migrations are checksum-verified, so edited or corrupted migration history stops startup instead of silently changing the schema.
+
+### Upgrading from 1.0.0
+
+Rebuild the image and restart the app with the commands above. Version 1.0.1 requires no
+database migration and makes no changes to stored data. A 1.0.0 container that never started
+because it could not read `/app/server/package.json` has not changed the data volume.
 
 ## Backup and restore
 

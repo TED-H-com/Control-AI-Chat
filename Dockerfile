@@ -31,8 +31,8 @@ RUN npm ci --omit=dev
 
 FROM node:24.21.0-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea419520094bc35842ff83dd8cbe6f9b6 AS runtime
 
-ARG APP_VERSION=1.0.0
-ARG VCS_REF=v1.0.0
+ARG APP_VERSION=1.0.1
+ARG VCS_REF=v1.0.1
 LABEL org.opencontainers.image.title="Control AI Chat" \
       org.opencontainers.image.version=$APP_VERSION \
       org.opencontainers.image.revision=$VCS_REF \
@@ -50,6 +50,10 @@ COPY --from=build-server /app/server/dist         ./dist
 COPY                     server/package.json      ./package.json
 COPY --from=build-web    /app/web/dist            /app/web/dist
 
+# COPY can preserve restrictive checkout modes on package.json and public assets.
+# Give node read and directory access without copying already accessible files into this layer.
+RUN find /app ! -type l \( ! -perm -go=r -o -type d ! -perm -go=x \) -exec chmod go+rX {} +
+
 # The data directory is the only writable path. It holds the SQLite database, its WAL sidecars,
 # and uploaded files. Mount a volume here; a container-local copy is lost on every upgrade.
 RUN mkdir -p /data/uploads && chown -R node:node /data
@@ -62,6 +66,10 @@ ENV NODE_ENV=production \
     UPLOAD_DIR=/data/uploads
 
 USER node
+
+RUN problems=$(find /app ! -type l \( ! -readable -o -type d ! -executable \) -print 2>&1) \
+ && [ -z "$problems" ] \
+ || { printf 'ERROR: node cannot read or traverse paths under /app\n%s\n' "$problems" >&2; exit 1; }
 
 EXPOSE 3010
 
