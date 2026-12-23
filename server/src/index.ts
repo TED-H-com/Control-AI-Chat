@@ -64,7 +64,7 @@ const gatewayConfig=process.env.AI_GATEWAY_CONFIG;
 function readGatewayConfig(raw:string){
   try{return JSON.parse(raw)}catch{throw new Error('Invalid AI_GATEWAY_CONFIG JSON')}
 }
-mountGateway(app,{db,files:services,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
+mountGateway(app,{db,audit,files:services,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
 app.route('/api/v1',createV1Routes(services));
 
 const webRoot = resolve(process.cwd(),'../web/dist');

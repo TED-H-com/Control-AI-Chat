@@ -9,7 +9,7 @@ import { prepareNudgeStatements } from './nudges.js';
 import { createDirectoryReader } from './directory.js';
 import { runMigrations } from '../../lib/migrations/index.js';
 import { forTenant } from '../../lib/db.js';
-import type { AuditService } from '../../lib/audit/index.js';
+import type { AuditAppendInput, AuditService } from '../../lib/audit/index.js';
 import { createSession } from '../../lib/identity/sessions.js';
 import type { RouteRequest } from '../../routes/types.js';
 import type { RequestPrincipal, Role, TenantId } from '../../shared/types.js';
@@ -39,10 +39,10 @@ function fixture(failAudit = false) {
   run(`INSERT INTO user_roles(tenant_id,user_id,role_id,created_at) VALUES(?,?,?,?)`, tenantId, userId, roleIds.get('owner')!, AT);
   run(`INSERT INTO user_roles(tenant_id,user_id,role_id,created_at) VALUES(?,?,?,?)`, tenantId, memberId, roleIds.get('member')!, AT);
 
-  const events: string[] = [];
-  const append = (input: { action: string }) => {
+  const events: AuditAppendInput[] = [];
+  const append = (input: AuditAppendInput) => {
     if (failAudit) throw new Error('forced audit failure');
-    events.push(input.action);
+    events.push(input);
     return { id: randomUUID(), tenantId, chainEpoch: 1, sequence: events.length, eventHash: 'a'.repeat(64), recordedAtMs: AT };
   };
   const audit = {
@@ -91,7 +91,12 @@ function fixture(failAudit = false) {
     now: AT,
   });
   const count = (sql: string, ...params: unknown[]) => database.prepare(sql).pluck().get(...params) as number;
-  return { database, adapter, request, openSession, count, events, tenantId, userId, memberId, allowAudit() { failAudit = false; } };
+  const key=(owner=memberId)=>{
+    const id=randomUUID();
+    run('INSERT INTO gateway_keys VALUES(?,?,?,?,?,?)',id,tenantId,owner,'grant',randomUUID(),AT);
+    return id;
+  };
+  return { database, adapter, request, openSession, key, count, events, tenantId, userId, memberId, allowAudit() { failAudit = false; } };
 }
 
 const withMatch = (request: RouteRequest, version: number): RouteRequest => {
@@ -100,7 +105,53 @@ const withMatch = (request: RouteRequest, version: number): RouteRequest => {
   return { ...request, headers };
 };
 
+test('registration rejection records the reviewer and application once without applicant data',async()=>{
+  const f=fixture(),id=randomUUID(),previous=process.env.COMMUNITY_TENANT_SLUG;
+  try{
+    process.env.COMMUNITY_TENANT_SLUG=f.database.prepare('SELECT slug FROM tenants WHERE id=?').pluck().get(f.tenantId) as string;
+    f.database.prepare('INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest) VALUES(?,?,?,?,?,?,?)')
+      .run(id,f.tenantId,randomUUID(),randomUUID(),'en',AT,randomUUID());
+    const request=f.request({decision:'reject'},{id});
+    for(let i=0;i<2;i++)assert.equal((await f.adapter.execute('admin.registrations.decide',request)).status,204);
+    assert.equal((await f.adapter.execute('admin.registrations.decide',f.request({decision:'reject'},{id}))).status,409);
+    assert.deepEqual(f.events.map(e=>e.action),['admin.registration_rejected']);
+    const [event]=f.events;
+    assert.deepEqual(event?.target,{type:'registration',id});
+    assert.equal(event?.actor.id,f.userId);
+    assert.equal(event?.actor.sessionId,request.tenant!.principal.sessionId);
+    assert.deepEqual(event?.metadata,{});
+  }finally{
+    if(previous===undefined)delete process.env.COMMUNITY_TENANT_SLUG;else process.env.COMMUNITY_TENANT_SLUG=previous;
+    f.database.close();
+  }
+});
+
 for (const operation of ['admin.users.update', 'admin.users.delete'] as const) {
+  test(`${operation} permanently revokes only the affected user's program keys`,async()=>{
+    const f=fixture(),ids=[f.key(),f.key()],other=f.key(f.userId);
+    try{
+      const suspend=operation==='admin.users.update',params={id:f.memberId};
+      const request=withMatch(f.request(suspend?{status:'suspended'}:null,params),AT);
+      await f.adapter.execute(operation,request);
+      assert.equal(f.count('SELECT count(*) FROM gateway_keys WHERE user_id=?',f.memberId),0);
+      await f.adapter.execute(operation,request);
+      if(suspend){
+        await f.adapter.execute(operation,withMatch(f.request({status:'active'},params),AT+1));
+        assert.equal(f.database.prepare('SELECT status FROM users WHERE id=?').pluck().get(f.memberId),'active');
+      }
+      assert.deepEqual(f.database.prepare('SELECT id FROM gateway_keys').pluck().all(),[other]);
+      const events=f.events.filter(e=>e.action==='identity.gateway_key_revoked');
+      assert.deepEqual(events.map(e=>e.target.id).sort(),ids.sort());
+      for(const event of events){
+        assert.equal(event.target.type,'gateway_key');
+        assert.equal(event.actor.id,f.userId);
+        assert.equal(event.subjectUserId,f.memberId);
+        assert.equal(event.context.requestId,request.requestId);
+        assert.deepEqual(event.metadata,{reason:suspend?'admin_suspended':'admin_deprovisioned'});
+      }
+    }finally{f.database.close()}
+  });
+
   test(`${operation} revokes all target sessions`, async () => {
     const f = fixture();
     try {
@@ -152,15 +203,31 @@ for (const operation of ['admin.users.update', 'admin.users.delete'] as const) {
   });
 }
 
+test('reactivating a previously suspended account discards legacy keys and preserves newly issued keys on profile edits',async()=>{
+  const f=fixture(),params={id:f.memberId};
+  try{
+    f.database.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.memberId);
+    const old=f.key();
+    await f.adapter.execute('admin.users.update',withMatch(f.request({status:'active'},params),AT));
+    assert.equal(f.count('SELECT count(*) FROM gateway_keys'),0);
+    assert.equal(f.events.find(e=>e.action==='identity.gateway_key_revoked')?.target.id,old);
+    const current=f.key();
+    await f.adapter.execute('admin.users.update',withMatch(f.request({status:'active',locale:'ja'},params),AT+1));
+    assert.deepEqual(f.database.prepare('SELECT id FROM gateway_keys').pluck().all(),[current]);
+  }finally{f.database.close()}
+});
+
 for (const operation of ['admin.users.update', 'admin.users.delete'] as const) {
   test(`${operation} rolls back session revocation when auditing fails`, async () => {
     const f = fixture(true);
     try {
       const target = [f.openSession(f.memberId), f.openSession(f.memberId)];
       const other = f.openSession(f.userId);
+      const key=f.key();
       const request = withMatch(f.request(operation === 'admin.users.update' ? { status: 'suspended' } : null, { id: f.memberId }), AT);
 
       await assert.rejects(f.adapter.execute(operation, request), /forced audit failure/u);
+      assert.equal(f.count('SELECT count(*) FROM gateway_keys WHERE id=?',key),1);
       assert.deepEqual(
         f.database.prepare('SELECT status,deleted_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.memberId),
         { status: 'active', deleted_at: null },
@@ -174,6 +241,7 @@ for (const operation of ['admin.users.update', 'admin.users.delete'] as const) {
 
       f.allowAudit();
       await f.adapter.execute(operation, request);
+      assert.equal(f.count('SELECT count(*) FROM gateway_keys WHERE id=?',key),0);
       const reason = operation === 'admin.users.update' ? 'admin_suspended' : 'admin_deprovisioned';
       for (const session of target) {
         assert.deepEqual(

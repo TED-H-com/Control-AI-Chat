@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import type { RouteRequest, RouteResult } from '../../routes/types.js';
 import type { TenantId } from '../../shared/types.js';
 import { forTenant } from '../../lib/db.js';
+import {revokeUserGatewayKeys} from '../../lib/gateway-keys.js';
 import { decryptSecret, encryptSecret, generateRecoveryCodes, generateTotpSecret, otpauthUri, recoveryCodeDigest, verifyTotp, type EncryptionKey } from '../../lib/identity/mfa.js';
 import { dummyPasswordVerification, hashPassword, normalizeEmail, verifyPassword } from '../../lib/identity/password.js';
 import { createSession, findRefreshSession, revokeSession, rotateRefresh } from '../../lib/identity/sessions.js';
@@ -64,9 +65,14 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
  });
  const hasRecentMfa=(tenantId:TenantId,userId:string,sessionId:string,at:number):boolean=>Boolean(forTenant({tenantId}).get(recentMfaSession,at,at-RECENT_MFA_MS,sessionId,userId));
  const tenant=(request:RouteRequest)=>{if(!request.tenant)throw new IdentityError('UNAUTHENTICATED','Authentication required');return request.tenant;};
+ const revokeMfaKeys=(request:RouteRequest,reason:string)=>{
+  const {principal:p,db:scope}=tenant(request);
+  revokeUserGatewayKeys(db,scope,p.userId,key=>httpAudit(request,p.tenantId,'auth.gateway_key_revoked',p.userId,key.id,{reason},p.sessionId));
+ };
  async function execute(operation:string,request:RouteRequest):Promise<RouteResult|null>{
   const input=json(request),at=clock();
-  if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,at,options.recoveryPepper,operation==='auth.communityApply');
+  if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,at,options.recoveryPepper,operation==='auth.communityApply',
+    (tenantId,id)=>httpAudit(request,tenantId,'auth.registration_submitted',null,id));
   if(operation==='auth.passwordForgot'){
    if(typeof input.email!=='string'||!input.email.trim())return{status:202,headers:noStore,body:forgotAccepted};
    const submittedEmail=input.email,submittedSlug=typeof input.tenantSlug==='string'&&input.tenantSlug.trim()?input.tenantSlug.trim():null;
@@ -258,6 +264,7 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_enrollments WHERE tenant_id=? AND user_id=?'),t.principal.userId);
     // A session opened before the second factor existed (or with the replaced one) must not outlive it.
     const sessionsRevoked=revokeOtherSessions(scope,t.principal.userId,t.principal.sessionId,at,'mfa_enrolled');
+    revokeMfaKeys(request,'mfa_enrolled');
     httpAudit(request,t.principal.tenantId,'auth.mfa_enabled',t.principal.userId,t.principal.userId,{sessionsRevoked});
     return generated;
    }).immediate();
@@ -273,6 +280,7 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_recovery_codes WHERE tenant_id=? AND user_id=?'),t.principal.userId);
     scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?'),t.principal.userId);
     const sessionsRevoked=revokeOtherSessions(scope,t.principal.userId,t.principal.sessionId,at,'mfa_disabled');
+    revokeMfaKeys(request,'mfa_disabled');
     httpAudit(request,t.principal.tenantId,'auth.mfa_disabled',t.principal.userId,t.principal.userId,{sessionsRevoked});
    }).immediate();
    return{status:204};

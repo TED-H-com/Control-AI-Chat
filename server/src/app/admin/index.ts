@@ -1,4 +1,6 @@
 import { normalizeBounded } from '../../lib/unicode.js';
+import { config } from '../../config.js';
+import {auditKeyRevocation,revokeUserGatewayKeys} from '../../lib/gateway-keys.js';
 import {APPLICATION_TTL_MS,registrationTarget} from '../identity/registration.js';
 import { PROVIDERS } from '../../lib/providers/registry.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -323,7 +325,7 @@ function setProviderGroupAccess(request:RouteRequest,input:Body,at:number,statem
 }
 
 export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(operation:string,request:RouteRequest):Promise<RouteResult>} {
-  const now=deps.now??Date.now,brandBlobs=createDiskBlobStore(deps.uploadDir??'/tmp/gateway-test-uploads');
+  const now=deps.now??Date.now,brandBlobs=createDiskBlobStore(deps.uploadDir??config.uploadDir);
   const permit=(request:RouteRequest,p:GovernancePermission) => {try{assertGovernancePermission(roles(request),p)}catch{throw new AdminError(403,`Missing permission: ${p}`,undefined,'missing_permission')}};
   const invitationIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,responseEncryptionKey:deps.invitationResponseEncryptionKey,namespace:'admin-user-invitation',now,cacheResult:replayWithoutCredential});
   const credentialLinkIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,responseEncryptionKey:deps.invitationResponseEncryptionKey,namespace:'admin-user-credential-link',now,cacheResult:replayWithoutCredential});
@@ -414,6 +416,9 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
             if(row.decision!==null)throw new AdminError(409,'Already reviewed');
             tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
               SET decision='reject',reviewer_id=?,reviewed_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?`),actor,at,id);
+            tx.append({tenantId:tenant.tenantId,action:'admin.registration_rejected',
+              actor:{type:'user',id:actor,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},
+              target:{type:'registration',id},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},metadata:{}});
             return {status:204};
           }
           const first=row.decision===null;
@@ -609,6 +614,8 @@ function updateSettings(request:RouteRequest,deps:AdminAdapterDependencies,tx:Au
 
 function userMutation(operation:'admin.users.update'|'admin.users.delete',request:RouteRequest,deps:AdminAdapterDependencies,tx:AuditTransaction,at:number,permit:Permit):RouteResult {
   const tenant=db(request),input=b(request),actor=request.tenant!.principal.userId;
+  const revokeKeys=(target:string,reason:string)=>revokeUserGatewayKeys(deps.database,tenant,target,
+    key=>auditKeyRevocation(tx,request.tenant!.principal,request.requestId,key,reason,at));
   const audit=(action:Parameters<AuditService['append']>[0]['action'],id:string,metadata:JsonObject={}) => tx.append({tenantId:tenant.tenantId,action,actor:{type:'user',id:actor,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:'user',id},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},metadata});
   if(operation==='admin.users.update'){
     const target=request.params.id!,previous=one(tenant.get(deps.statements.getUser,target));
@@ -626,7 +633,12 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     const expected=expectedVersion(request),updatedAt=Math.max(at,expected+1);
     const row=tenant.get(deps.statements.updateUser,optionalString(input.displayName,200)??null,status??null,optionalLocale(input.locale,'locale')??null,updatedAt,target,expected);
     if(!row){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource was not found')}
-    if(status!==undefined&&status!=='active')tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_suspended',target);
+    if(status==='suspended'){
+      tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_suspended',target);
+      revokeKeys(target,'admin_suspended');
+    }
+    // Accounts suspended before key revocation was introduced may still have keys.
+    if(status==='active'&&previous.status==='suspended')revokeKeys(target,'admin_reactivated');
     if(input.role!==undefined)assignRole(request,tenant,deps.statements,target,s(input.role,'role',30) as TenantRole,at,permit);
     const receipt=audit(input.role!==undefined?'admin.role_changed':'admin.user_updated',target,{fields});
     if(input.status==='active'&&previous.status!=='active')audit('admin.user_enabled',target);
@@ -641,6 +653,7 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     if(deleted.changes===0){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource not found')}
     tenant.run(deps.statements.cancelUserCredentialLinks,updatedAt,target);
     tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_deprovisioned',target);
+    revokeKeys(target,'admin_deprovisioned');
     audit('admin.user_deleted',target);return {status:204};
   }
   throw new AdminError(404,'Resource not found');

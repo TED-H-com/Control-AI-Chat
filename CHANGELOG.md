@@ -5,6 +5,13 @@ use ISO 8601.
 
 ## [Unreleased]
 
+### Fixed
+
+- Suspending or deprovisioning an account and changing MFA permanently revoke
+  all its program keys. Reactivation also clears keys left by earlier suspensions.
+- The audit log now records program key creation and revocation, gateway settings
+  saved through the management API, and community application submissions and rejections.
+
 ## [1.0.1] - 2026-12-23
 
 ### Added
@@ -143,8 +150,8 @@ a governed workspace: program keys for the chat gateway, and applications with m
   statement before raising a limit.
 - A streamed gateway response sends its headers when the first output arrives, so a slow first
   token is subject to the same proxy idle timeout as a non-streamed call.
-- A program key stays valid when its owner's account is reactivated or its second factor changes.
-  Revoke the key in Settings or through the gateway administration API to end it.
+- In 1.0.0 and 1.0.1, program keys could survive account reactivation or a second
+  factor change. See the fix under Unreleased.
 
 [1.0.1]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.1
 [1.0.0]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.0

@@ -5,6 +5,9 @@ import test from 'node:test';
 import { Hono } from 'hono';
 import { db,forTenant } from '../lib/db.js';
 import { provisionTenant } from '../lib/identity/tenant-provision.js';
+import { totp } from '../lib/identity/mfa.js';
+import { verifyAuditChain } from '../lib/audit/index.js';
+import { provisionTestTenant } from '../test/tenant-fixture.js';
 import type { RouteEnv } from './types.js';
 import type { ChatPipelineServices } from './chat.js';
 import type { RequestPrincipal,TenantId } from '../shared/api.js';
@@ -25,7 +28,7 @@ test('program keys are shown once, checked against live permissions and revocabl
     async *streamProvider(){calls++;yield {type:'text',text:'hello'};yield {type:'usage',inputTokens:2,outputTokens:1,costUsd:0}},
     async persistEvent(){},async complete(){return {content:'hello'}},async fail(){},async audit(){}
   } as unknown as ChatPipelineServices;
-  mountGateway(app,{db,chat,forTenant,principal:()=>active?owner:null,
+  mountGateway(app,{db,audit,chat,forTenant,principal:()=>active?owner:null,
     files:{async execute(op,request){
       assert.equal(op,'files.upload');
       assert.equal(request.tenant?.principal.userId,userId);
@@ -36,6 +39,12 @@ test('program keys are shown once, checked against live permissions and revocabl
   const issued=await app.request(path,{method:'POST',body:JSON.stringify({grant:'sdk'})});
   assert.equal(issued.status,201);
   const {token,id}=await issued.json() as {token:string;id:string};
+  const keyEvents=()=>db.prepare(`SELECT action,actor_id,subject_user_id,target_type,target_id,metadata_json FROM audit_events
+    WHERE tenant_id=? AND target_id=? ORDER BY sequence`).all(tenantId,id);
+  const target={actor_id:userId,subject_user_id:userId,target_type:'gateway_key',target_id:id};
+  await t.test('key creation records the key ID without credential material',()=>{
+    assert.deepEqual(keyEvents(),[{...target,action:'identity.gateway_key_created',metadata_json:'{}'}]);
+  });
   assert.match(token,/^gw_/);
   assert.ok(!(await (await app.request(path)).text()).includes(token));
   assert.ok(!JSON.stringify(db.prepare('SELECT * FROM gateway_keys WHERE id=?').get(id)).includes(token));
@@ -88,13 +97,66 @@ test('program keys are shown once, checked against live permissions and revocabl
   });
   active=false;
   assert.equal((await send(token)).status,401);
+  await t.test('a stale principal cannot issue a key while suspended',async()=>{
+    assert.equal((await app.request(path,{method:'POST',body:JSON.stringify({grant:'sdk'})})).status,403);
+  });
   active=true;
   assert.equal((await app.request(path+'/'+id,{method:'DELETE'})).status,204);
   assert.equal((await send(token)).status,401);
   assert.equal(calls,2);
+  await t.test('repeated self revocation records one event',async()=>{
+    assert.equal((await app.request(path+'/'+id,{method:'DELETE'})).status,204);
+    assert.deepEqual(keyEvents().slice(1),[{...target,action:'identity.gateway_key_revoked',metadata_json:'{"reason":"self"}'}]);
+  });
 });
 
-import { principal,services } from '../integration-services.js';
+import { audit,principal,services } from '../integration-services.js';
+
+test('issued keys stay invalid after account reactivation and MFA enrollment',async()=>{
+  const now=Date.now(),userId=randomUUID();
+  const tenant=provisionTestTenant(db,{name:'Lifecycle',email:randomUUID(),now,configured:false});
+  const tenantId=tenant.tenantId as TenantId,owner=principal(tenant.ownerUserId,tenantId,randomUUID())!;
+  db.prepare("INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,?,?,'unused','active',?,?)")
+    .run(userId,tenantId,randomUUID(),userId,now,now);
+  db.prepare("INSERT INTO user_roles(tenant_id,user_id,role_id,created_at) SELECT tenant_id,?,id,? FROM roles WHERE tenant_id=? AND key='member'")
+    .run(userId,now,tenantId);
+  const member=principal(userId,tenantId,randomUUID())!,app=new Hono<RouteEnv>();
+  app.use('/api/v1/*',async(c,next)=>{c.set('principal',member);await next()});
+  mountGateway(app,{db,audit,principal,chat:services.chat,forTenant,config:{grants:[{id:'sdk',userId,tenantId,models:['m'],monitor:false}]}});
+  const issue=async()=>{
+    const response=await app.request('/api/v1/gateway/keys',{method:'POST',body:JSON.stringify({grant:'sdk'})});
+    assert.equal(response.status,201);
+    const {id,token}=await response.json() as {id:string;token:string};
+    const status=async()=>(await app.request('/api/gateway/v1/models',{headers:{Authorization:'Bearer '+token}})).status;
+    assert.equal(await status(),200);
+    return {id,status};
+  };
+  const request=(actor:RequestPrincipal,body:unknown)=>{
+    const requestId=randomUUID();
+    return {requestId,tenant:{principal:actor,db:forTenant({tenantId}),requestId,now:new Date()},
+      headers:new Headers(),params:{id:userId},query:{},rawBody:null,body};
+  };
+  const first=await issue();
+  for(const status of ['suspended','active']){
+    const version=db.prepare('SELECT updated_at FROM users WHERE id=?').pluck().get(userId);
+    const change=request(owner,{status});
+    change.headers.set('If-Match','"'+version+'"');
+    change.headers.set('Idempotency-Key',randomUUID());
+    assert.equal((await services.execute('admin.users.update',change)).status??200,200);
+    assert.equal(await first.status(),401);
+  }
+  const next=await issue();
+  const setup=await services.execute('identity.mfaSetup',request(member,{}));
+  assert.equal(await next.status(),200);
+  await services.execute('identity.mfaVerify',request(member,{code:totp((setup.body as {secret:string}).secret)}));
+  assert.equal(await next.status(),401);
+  assert.deepEqual(db.prepare(`SELECT actor_id,subject_user_id,target_id FROM audit_events WHERE tenant_id=?
+    AND action='identity.gateway_key_revoked' ORDER BY sequence`).all(tenantId),[
+    {actor_id:owner.userId,subject_user_id:userId,target_id:first.id},
+    {actor_id:userId,subject_user_id:userId,target_id:next.id}
+  ]);
+  assert.equal(verifyAuditChain(db,tenantId).valid,true);
+});
 
 test('real governed run uses the granted provider pool and atomically exhausts priority slots',async t=>{
   const tenantId=randomUUID() as TenantId,userId=randomUUID();
@@ -123,7 +185,7 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   });
   const upstreams=['SECOND','FIRST','OTHER'].map((id,i)=>({id,provider:'openai' as const,tenantId,quota:1,priority:[2,1,0][i]!}));
   for(const {id} of upstreams)process.env['AI_GATEWAY_KEY_'+id]='test-fixture-'+id;
-  mountGateway(app,{db,principal,chat:services.chat,forTenant,config:{upstreams,
+  mountGateway(app,{db,audit,principal,chat:services.chat,forTenant,config:{upstreams,
     grants:[{id:'pool',tenantId,userId,models:[model],upstreams:['SECOND','FIRST'],strategy:'priority'}]}});
   const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"pool"}'});
   const {token}=await issued.json() as {token:string};
@@ -155,7 +217,7 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const controlled=new Hono<RouteEnv>();
   controlled.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
   const common={tenantId,userId,models:[model],upstreams:['OTHER'],strategy:'random' as const};
-  mountGateway(controlled,{db,principal,chat:services.chat,forTenant,config:{upstreams,grants:[
+  mountGateway(controlled,{db,audit,principal,chat:services.chat,forTenant,config:{upstreams,grants:[
     {...common,id:'deny',blocked:true},{...common,id:'list',modules:['models']},
     {...common,id:'strict',modules:['chat'],monitor:true},{...common,id:'observe',gate:'monitor',monitor:false}
   ]}});
@@ -177,7 +239,7 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   assert.ok(!events.some(line=>/observe|restricted|gw_|test-fixture/.test(line)));
   const toolApp=new Hono<RouteEnv>();
   toolApp.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
-  mountGateway(toolApp,{db,principal,chat:services.chat,forTenant,config:{
+  mountGateway(toolApp,{db,audit,principal,chat:services.chat,forTenant,config:{
     upstreams:[{id:'TOOL',provider:'openai',tenantId,quota:10,priority:1}],
     grants:[{id:'fn',tenantId,userId,models:[model],upstreams:['TOOL'],modules:['chat','tools']}]}});
   const issueFn=await toolApp.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"fn"}'});
@@ -239,7 +301,7 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
   function mount(adminTenants:string[]){
     const app=new Hono<RouteEnv>();
     app.use('/api/v1/*',async(c,next)=>{c.set('principal',actor);await next()});
-    mountGateway(app,{db,chat:services.chat,principal,forTenant,config:{adminTenants,grants:[],upstreams:[upstream]}});
+    mountGateway(app,{db,audit,chat:services.chat,principal,forTenant,config:{adminTenants,grants:[],upstreams:[upstream]}});
     return app;
   }
   const path='/api/v1/gateway/admin';
@@ -263,7 +325,7 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
   const keys='/api/v1/gateway/keys';
   const issued=await mount([tenantId]).request(keys,{method:'POST',body:'{"grant":"example"}'});
   assert.equal(issued.status,201);
-  const {token}=await issued.json() as any;
+  const {token,id}=await issued.json() as {token:string;id:string};
   const models=()=>app.request('/api/gateway/v1/models',{headers:{Authorization:'Bearer '+token}});
   assert.equal((await models()).status,200);
   assert.equal((await save([{...grant,blocked:true}],1)).status,200);
@@ -271,6 +333,30 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
   assert.equal((await save([],2)).status,200);
   assert.equal((await save([grant],3)).status,200);
   assert.equal((await models()).status,401);
+  await t.test('only successful policy changes are audited',()=>{
+    const settings=db.prepare(`SELECT actor_id,target_id,metadata_json FROM audit_events
+      WHERE tenant_id=? AND action='admin.gateway_settings_changed' ORDER BY sequence`).all(tenantId);
+    assert.deepEqual(settings,[1,2,3,4].map(revision=>({actor_id:userId,target_id:tenantId,metadata_json:JSON.stringify({revision})})));
+  });
+  await t.test('grant removal records each revocation',()=>{
+    assert.deepEqual(db.prepare(`SELECT actor_id,subject_user_id,target_id,metadata_json FROM audit_events
+      WHERE tenant_id=? AND action='identity.gateway_key_revoked'`).all(tenantId),[
+      {actor_id:userId,subject_user_id:userId,target_id:id,metadata_json:'{"reason":"grant_removed"}'}
+    ]);
+  });
+  await t.test('delegated revocation records the owner and the affected user once',async()=>{
+    const member=randomUUID(),key=randomUUID();
+    db.prepare("INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,?,?,'unused','active',?,?)")
+      .run(member,tenantId,randomUUID(),member,Date.now(),Date.now());
+    db.prepare('INSERT INTO gateway_keys VALUES(?,?,?,?,?,?)').run(key,tenantId,member,'other',randomUUID(),Date.now());
+    assert.equal((await app.request(keys+'/'+key,{method:'DELETE'})).status,204);
+    assert.ok(db.prepare('SELECT 1 FROM gateway_keys WHERE id=?').get(key));
+    for(let i=0;i<2;i++)assert.equal((await app.request(path+'/keys/'+key,{method:'DELETE'})).status,204);
+    assert.deepEqual(db.prepare(`SELECT actor_id,subject_user_id,metadata_json FROM audit_events
+      WHERE tenant_id=? AND action='identity.gateway_key_revoked' AND target_id=?`).all(tenantId,key),[
+      {actor_id:userId,subject_user_id:member,metadata_json:'{"reason":"admin"}'}
+    ]);
+  });
   await t.test('a disabled grant model stays unavailable while a quota edit preserves its key',async sub=>{
     setTenantProviderCredential(db,{tenantId,provider:'openai',secret:randomUUID(),key:new Uint8Array(32)});
     const other=snapshot.models.find((m:any)=>m.provider==='openai'&&m.id!==model).id;
@@ -291,6 +377,15 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
     assert.equal((await send(model)).status,422);
     assert.equal((await send(other)).status,200);
     assert.equal(dispatch.mock.callCount(),2);
+  });
+  await t.test('a failed audit rolls back the gateway revision and key removal',async()=>{
+    const before=db.prepare('SELECT id FROM gateway_keys WHERE tenant_id=?').pluck().all(tenantId);
+    assert.ok(before.length);
+    db.prepare("UPDATE audit_chain_heads SET status='broken' WHERE tenant_id=?").run(tenantId);
+    app.onError((_error,c)=>c.body(null,500));
+    assert.equal((await save([],6)).status,500);
+    assert.equal(db.prepare('SELECT revision FROM gateway_settings WHERE tenant_id=?').pluck().get(tenantId),6);
+    assert.deepEqual(db.prepare('SELECT id FROM gateway_keys WHERE tenant_id=?').pluck().all(tenantId),before);
   });
 });
 
@@ -333,7 +428,7 @@ test('in-flight allowances count across keys, settle once against dispatch time 
   await t.test('monthly billing snapshots pending and settled costs before fetching the statement',async sub=>{
     const app=new Hono<RouteEnv>(),owner=principal(userId,tenantId,randomUUID())!;
     app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
-    mountGateway(app,{db,chat:services.chat,principal,forTenant,config:{adminTenants:[tenantId],grants:[],upstreams:[slot]}});
+    mountGateway(app,{db,audit,chat:services.chat,principal,forTenant,config:{adminTenants:[tenantId],grants:[],upstreams:[slot]}});
     sub.mock.method(Date,'now',()=>now);
     process.env.AI_GATEWAY_BILLING_TOKEN_LIMIT=randomUUID();
     process.env.AI_GATEWAY_BILLING_KEY_ID_LIMIT=id;
@@ -374,7 +469,7 @@ for(const scope of ['user','group'] as const){
     app.use('/api/v1/*',async(c,next)=>{c.set('principal',principal(userId,tenantId,randomUUID())!);await next()});
     process.env.AI_GATEWAY_KEY_CAP='fixture-no-dispatch';
     const fetch=t.mock.method(globalThis,'fetch',async()=>{throw new Error('must not dispatch')});
-    mountGateway(app,{db,principal,chat:services.chat,forTenant,config:{
+    mountGateway(app,{db,audit,principal,chat:services.chat,forTenant,config:{
       grants:[{id:'cap',userId,tenantId,models:[model],upstreams:['CAP']}],
       upstreams:[{id:'CAP',tenantId,provider:'openai',priority:1,quota:5}]}});
     async function send(stream=false){
@@ -412,7 +507,7 @@ test('a key revoked during preflight cannot dispatch on the default provider',as
     async persistEvent(){},async complete(){return {content:'test'}},async fail(){},async audit(){}
   } as unknown as ChatPipelineServices;
   const grant={id:'revoke',tenantId,userId,models:['m'],secret:'unexpected-server-value'};
-  mountGateway(app,{db,principal,chat,forTenant,config:{grants:[grant],adminTenants:[tenantId]}});
+  mountGateway(app,{db,audit,principal,chat,forTenant,config:{grants:[grant],adminTenants:[tenantId]}});
   const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"revoke"}'});
   const {token}=await issued.json() as {token:string};
   const reply=await app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
