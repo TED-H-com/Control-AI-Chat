@@ -59,6 +59,10 @@ export function principal(userId:string,tenantId:string,sessionId:string):Reques
   const currentPermissions=new Set(rows.map(row=>row.permission_key?fromStorageKey(row.permission_key):null).filter((value):value is Permission=>value!==null&&permissions.includes(value)));
   return {userId,tenantId:tenantId as TenantId,membershipId:userId,sessionId,roles,permissions:currentPermissions};
 }
+const liveSession=db.prepare('SELECT 1 FROM sessions WHERE tenant_id=? AND user_id=? AND id=? AND revoked_at IS NULL AND expires_at>?');
+export function sessionActive(tenantId:TenantId,userId:string,sessionId:string,at:number):boolean {
+  return Boolean(liveSession.get(tenantId,userId,sessionId,at));
+}
 export function resolvePrincipal(cookie:string|undefined):RequestPrincipal|null {
   if (!cookie) return null;
   const match=/(?:^|;\s*)__Host-session=([^;]+)/.exec(cookie);

@@ -23,7 +23,7 @@ async function completions(overrides:Partial<ChatPipelineServices>){
     async reserveBudget(){return {id:'r'}},async dispatchStarted(){},
     async persistEvent(){},async complete(){return {content:''}},async fail(){},async audit(){},...overrides
   } as unknown as ChatPipelineServices;
-  mountGateway(app,{db,audit,chat,forTenant,principal,config:{grants:[{id:'sdk',tenantId,userId,models:['m']}]}});
+  mountGateway(app,{db,audit,chat,forTenant,principal,sessionActive:()=>true,config:{grants:[{id:'sdk',tenantId,userId,models:['m']}]}});
   const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"sdk"}'});
   const {token}=await issued.json() as {token:string};
   return (stream:boolean)=>app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
