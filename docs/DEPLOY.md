@@ -327,7 +327,8 @@ Database migrations run at application boot. Applied migrations are checksum-ver
 ### Upgrading from 1.0.0
 
 Rebuild the image and restart the app with the commands above. Version 1.0.1 requires no
-database migration and makes no changes to stored data.
+database migration and makes no changes to stored data. A 1.0.0 container that never started
+because it could not read `/app/server/package.json` has not changed the data volume.
 
 ## Backup and restore
 

@@ -34,4 +34,5 @@ test('the runtime image keeps /app root-owned and checks access as node',()=>{
   assert.ok(guard.includes(String.raw`find /app ! -type l \( ! -readable -o -type d ! -executable \) -print 2>&1`));
   assert.match(guard,/&& \[ -z "\$problems" \] \|\| .*exit 1/);
   assert.doesNotMatch(runtime,/\bchown\b(?! -R node:node \/data$)/m,'only /data should change ownership');
+  assert.doesNotMatch(runtime,/chmod[^\n]*[+=][rxXst]*w|--chmod=\d*[2367]\b/,'nothing may become writable for others');
 });
