@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {createServer} from 'node:net';
 import nodemailer from 'nodemailer';
 
-const root=mkdtempSync(join(tmpdir(),'rac-community-'));
+const root=mkdtempSync(join(tmpdir(),'control-ai-chat-community-'));
 process.on('exit',()=>rmSync(root,{recursive:true,force:true}));
 const listener=createServer();
 await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));

@@ -21,17 +21,17 @@ test('registration stays closed by default and limits duplicate submissions with
     assert.deepEqual((await invoke())?.body,{enabled:false});
     process.env.COMMUNITY_TENANT_SLUG='team';
     assert.deepEqual((await invoke())?.body,{enabled:true});
-    const input={email:'LIN+hello@Gmail.com',displayName:'Lin'};
+    const input={email:'LIN+hello@Example.com',displayName:'Lin'};
     const submit=await invoke(input);
     assert.equal(submit?.status,202);
     for(let i=0;i<19;i++)assert.deepEqual(await invoke({...input,displayName:'Another'}),submit);
     assert.equal((await invoke(input))?.status,429);
     assert.deepEqual(db.prepare('SELECT tenant_id,display_name,email FROM community_registrations').all(),
-      [{tenant_id:id,display_name:'Lin',email:'lin+hello@gmail.com'}]);
+      [{tenant_id:id,display_name:'Lin',email:'lin+hello@example.com'}]);
     assert.equal(db.prepare('SELECT count(*) FROM users').pluck().get(),0);
     now+=3_600_001;
     assert.deepEqual(await invoke(input),submit);
-    for(const email of ['x@@mail.example','xx\r\nBcc: someone@other.test','a@b.com,d@e.net','ab..c@example.org']){
+    for(const email of ['x@@mail.example','xx\r\nBcc: someone@other.test','a@example.com,d@example.net','ab..c@example.org']){
       assert.equal((await invoke({email,displayName:'Imposter'}))?.status,422);
     }
     db.exec("UPDATE tenants SET status='suspended'");
