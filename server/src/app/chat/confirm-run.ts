@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import type { AuditService } from '../../lib/audit/index.js';
 import { redeemWarningConfirmation, verifyWarningToken, type WarningConfirmation, type WarningRejection } from '../../lib/gate/warning-confirmation.js';
 import { errorEnvelope, type TenantContext } from '../../lib/http/index.js';
-import { streamAuthorized,type ChatPipelineServices,type ChatReservation } from './pipeline.js';
+import { startReservationHeartbeat,streamAuthorized,type ChatPipelineServices,type ChatReservation } from './pipeline.js';
 import type { ChatRun, ErrorCode, Message, StreamEvent } from '../../shared/api.js';
 import {governedPipelineError} from './pipeline-error.js';
 
@@ -89,7 +89,9 @@ export async function beginWarningConfirmation(deps:ConfirmRunDependencies,tenan
 }
 
 /** Streams the resumed run. Mirrors the /chat/runs pipeline event for event; the caller frames and persists. */
-export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:TenantContext,prepared:PreparedRun,signal:AbortSignal):AsyncGenerator<StreamEvent> {
+export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:TenantContext,prepared:PreparedRun,parent:AbortSignal):AsyncGenerator<StreamEvent> {
+  const controller=new AbortController(),signal=AbortSignal.any([parent,controller.signal]);
+  let stopHeartbeat:(()=>void)|undefined;
   const services=deps.chat,runId=prepared.run.id,messageId=prepared.assistant.id;
   let reservation:ChatReservation|null=null,delivered=0;
   try {
@@ -118,6 +120,7 @@ export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:Ten
     }
     if(pre.action==='redact'||pre.action==='mask')yield {event:'gate.notice',data:{runId,direction:pre.direction??'outbound',action:pre.action,decisionId:pre.decisionId,protectedItemCount:pre.protectedItemCount,message:pre.message}};
     reservation=await services.reserveBudget(tenant,prepared.run);
+    stopHeartbeat=startReservationHeartbeat(services,tenant,prepared.run,reservation,signal,()=>controller.abort());
     await services.dispatchStarted(tenant,prepared.run,reservation);
     yield {event:'run.status',data:{runId,status:'streaming'}};
     yield {event:'message.created',data:{runId,message:prepared.assistant}};
@@ -134,5 +137,5 @@ export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:Ten
     catch (auditError) { console.error(`AUDIT GAP run=${runId} tenant=${tenant.principal.tenantId} deliveredCodePoints=${delivered}: the confirmed run streamed output but no completion or failure record could be written`,auditError); }
     if (cancelled) yield {event:'run.cancelled',data:{runId,partialMessageId:messageId,usage:null}};
     else yield {event:'run.failed',data:{runId,error:api,partialMessageId:messageId}};
-  }
+  } finally { stopHeartbeat?.(); }
 }

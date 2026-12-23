@@ -6,7 +6,7 @@ import {chatErrorReason,governedPipelineError} from '../app/chat/pipeline-error.
 export {governedPipelineError} from '../app/chat/pipeline-error.js';
 import type { RouteEnv } from './types.js';
 
-import { streamAuthorized,type ChatGateResult,type ChatPipelineServices,type ChatReservation } from '../app/chat/pipeline.js';
+import { startReservationHeartbeat,streamAuthorized,type ChatGateResult,type ChatPipelineServices,type ChatReservation } from '../app/chat/pipeline.js';
 export type { ChatPipelineServices,ChatGateResult,ChatReservation,ProviderChunk } from '../app/chat/pipeline.js';
 
 const encoder=new TextEncoder();
@@ -83,11 +83,10 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
       let eventId=0; let lastWrite=Date.now(); let closed=false;
       const stream=chatEventStream(c.req.raw.signal,async(signal,send,abort)=>{
         const emit=async(event:StreamEvent):Promise<void>=>{ if(closed)return; const id=++eventId; await services.persistEvent(tenant,prepared.run.id,id,event); send(frame(id,event)); lastWrite=Date.now(); };
-        let reservation:ChatReservation|null=null,lastReservationHeartbeat=Date.now(),delivered=0;
+        let reservation:ChatReservation|null=null,delivered=0,stopHeartbeat:(()=>void)|undefined;
         const heartbeat=setInterval(()=>{
           const now=Date.now();
           if(!closed&&now-lastWrite>=15_000){send(encoder.encode(`: keepalive ${now}\n\n`));lastWrite=now;}
-          if(!closed&&reservation&&services.heartbeatReservation&&now-lastReservationHeartbeat>=60_000){lastReservationHeartbeat=now;void services.heartbeatReservation(tenant,prepared.run,reservation).catch(()=>abort());}
         },1000);
         try {
           await emit({event:'run.created',data:{run:prepared.run}}); await emit({event:'run.status',data:{runId:prepared.run.id,status:'gating'}});
@@ -109,6 +108,7 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
           }
           signal.throwIfAborted();
           reservation=await services.reserveBudget(tenant,prepared.run);
+          stopHeartbeat=startReservationHeartbeat(services,tenant,prepared.run,reservation,signal,abort);
           await services.dispatchStarted(tenant,prepared.run,reservation);
           await emit({event:'run.status',data:{runId:prepared.run.id,status:'streaming'}}); await emit({event:'message.created',data:{runId:prepared.run.id,message:prepared.assistant}});
           for await(const event of streamAuthorized(services,tenant,prepared,pre,reservation,signal,false)){
@@ -128,7 +128,7 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
           try{await services.audit(tenant,prepared.run,'failure',{cancelled});}
           catch(auditError){console.error(`AUDIT GAP run=${prepared.run.id} tenant=${tenant.principal.tenantId} deliveredCodePoints=${delivered}: the run streamed output but no completion or failure record could be written`,auditError);}
           if(cancelled) await emit({event:'run.cancelled',data:{runId:prepared.run.id,partialMessageId:prepared.assistant.id,usage:null}}); else await emit({event:'run.failed',data:{runId:prepared.run.id,error:api,partialMessageId:prepared.assistant.id}});
-        } finally { closed=true;clearInterval(heartbeat); }
+        } finally { closed=true;clearInterval(heartbeat);stopHeartbeat?.(); }
       });
       return new Response(stream,{status:200,headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no','X-API-Version':'1','X-Request-Id':tenant.requestId}});
     });

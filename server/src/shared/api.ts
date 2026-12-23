@@ -228,7 +228,7 @@ export type StreamEvent =
   | { event:'tool.completed'; data:{runId:UUID;toolCallId:UUID;outputSummary:string;citationFileIds:UUID[];durationMs:number} }
   | { event:'tool.failed'; data:{runId:UUID;toolCallId:UUID;code:ErrorCode;message:string} }
   | { event:'usage.summary'; data:{runId:UUID;usage:UsageSummary} }
-  | { event:'run.completed'; data:{runId:UUID;conversationId:UUID;message:Message;usage:UsageSummary} }
+  | { event:'run.completed'; data:{runId:UUID;conversationId:UUID;message:Message;usage:UsageSummary;finishReason?:'stop'|'length'|'content_filter'|'tool_call'|'cancelled'|'unknown'|'error'} }
   | { event:'run.failed'; data:{runId:UUID;error:ApiError['error'];partialMessageId:UUID|null} }
   | { event:'run.cancelled'; data:{runId:UUID;partialMessageId:UUID|null;usage:UsageSummary|null} };
 export interface LoginInput { email:string; password:string; totpCode?:string }

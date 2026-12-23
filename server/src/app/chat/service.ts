@@ -9,7 +9,7 @@ import {
   type FastMultiModelPlan, type ReservationGrant, type RoutingCandidate, type RoutingEffort,
   type SettlementInput, type SingleRouteSelection,
 } from '../../lib/governance/index.js';
-import { estimateUsage } from '../../lib/providers/metering.js';
+import { estimateUsage, usage as measuredUsage } from '../../lib/providers/metering.js';
 import type { ProviderRegistry } from '../../lib/providers/registry.js';
 import type { TenantProviderRegistry } from '../../lib/providers/tenant-registry.js';
 import type { ChatMessage, ChatProvider, ChatRequest, ModelCatalogEntry, ReasoningEffort, StreamEvent as ProviderEvent, Usage } from '../../lib/providers/types.js';
@@ -44,7 +44,7 @@ interface ExistingViolationRow { id:string;approval_id:string|null;status:string
 interface IdempotencyRow { id:string;request_sha256:string;status:'claimed'|'dispatching'|'completed'|'failed';run_id:string|null;response_json:string|null }
 interface WarningExpiryRow { tenant_id:TenantId;evaluation_id:string;user_id:string|null;conversation_id:string|null;message_id:string|null;direction:'outbound'|'file';matched_detector_keys_json:string;idempotency_id:string|null;run_id:string|null;assistant_message_id:string|null;response_json:string|null }
 interface ConfirmedWarning { readonly evaluationId:string;readonly token:string;readonly policyFingerprint:string;readonly ruleIds:readonly string[] }
-interface RunState { tenantId:TenantId;userId:string;run:ChatRun;assistant:Message;model:ModelRow;messages:readonly ChatMessage[];providerMessages:readonly ChatMessage[]|null;outboundText:string;attachments:readonly AttachmentRow[];projectId:string|null;attachmentContextTruncated:boolean;reasoningEffort:ReasoningEffort;idempotencyId:string;preflight:GateVerdict|null;preflightDirection:'outbound'|'file';postflight:GateVerdict|null;reservation:ReservationGrant|null;usage:Usage|null;providerRequestId:string|null;finishReason:string|null;postflightText:string;cancelled:boolean;pendingPersistence:(()=>void)|null;newConversation:boolean;parentMessageId:string|null;sequenceNo:number;editedFromMessageId:string|null;confirmedWarnings:Partial<Record<'outbound'|'file',ConfirmedWarning>>;submittedAction:'chat.message_submitted'|'chat.message_regenerated'|'chat.message_edited_resubmitted';submitted:boolean;routingMode:'auto'|'single'|'multi_model';routingEffort:RoutingEffort;routingPreferredProvider:'openai'|'anthropic'|'google'|'xai'|null;routingPreferredModelId:string|null;routingTaskText:string;routingEstimatedOutputTokens:number;routeDecisionId:string|null;routeSelection:SingleRouteSelection|null;multiPlan:FastMultiModelPlan|null;multiWorkflowId:string|null;providerCostMicrousd:number|null;customerChargeMicrousd:number|null;baselineCostMicrousd:number|null;savingsMicrousd:number|null;credentialSource:'platform'|'byok'|'legacy_unknown' }
+interface RunState { tenantId:TenantId;userId:string;run:ChatRun;assistant:Message;model:ModelRow;messages:readonly ChatMessage[];providerMessages:readonly ChatMessage[]|null;outboundText:string;attachments:readonly AttachmentRow[];projectId:string|null;attachmentContextTruncated:boolean;reasoningEffort:ReasoningEffort;idempotencyId:string;preflight:GateVerdict|null;preflightDirection:'outbound'|'file';postflight:GateVerdict|null;reservation:ReservationGrant|null;usage:Usage|null;providerRequestId:string|null;finishReason:Extract<ProviderEvent,{type:'finish'}>['reason']|null;postflightText:string;cancelled:boolean;pendingPersistence:(()=>void)|null;newConversation:boolean;parentMessageId:string|null;sequenceNo:number;editedFromMessageId:string|null;confirmedWarnings:Partial<Record<'outbound'|'file',ConfirmedWarning>>;submittedAction:'chat.message_submitted'|'chat.message_regenerated'|'chat.message_edited_resubmitted';submitted:boolean;routingMode:'auto'|'single'|'multi_model';routingEffort:RoutingEffort;routingPreferredProvider:'openai'|'anthropic'|'google'|'xai'|null;routingPreferredModelId:string|null;routingTaskText:string;routingEstimatedOutputTokens:number;routeDecisionId:string|null;routeSelection:SingleRouteSelection|null;multiPlan:FastMultiModelPlan|null;multiWorkflowId:string|null;providerCostMicrousd:number|null;customerChargeMicrousd:number|null;baselineCostMicrousd:number|null;savingsMicrousd:number|null;credentialSource:'platform'|'byok'|'legacy_unknown' }
 interface RunState { tone?:ToneKey }
 interface RunState { role?:RoleKey }
 interface RunState { assistantId?:string;assistantPrompt?:string }
@@ -472,7 +472,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
         state.providerRequestId=`multi:${state.multiWorkflowId}`;state.finishReason='stop';
         const completedAt=this.#now();if(tenant.db.run(this.#q.finishMultiWorkflow,'completed',6,completedAt,null,completedAt,state.multiWorkflowId,this.#multiWorkflowOwner,completedAt).changes!==1)throw new Error('Multi-model workflow completion fence was lost');
         yield{type:'text',text:result.text};
-        yield{type:'usage',inputTokens:result.inputTokens,outputTokens:result.outputTokens,costUsd:(aggregate?.provider_cost??0)/1_000_000};
+        yield{type:'usage',inputTokens:result.inputTokens,outputTokens:result.outputTokens,finishReason:state.finishReason,costUsd:(aggregate?.provider_cost??0)/1_000_000};
         return;
       }catch(error){
         const aggregate=this.#q.multiBilling.get(tenant.principal.tenantId,state.multiWorkflowId);
@@ -489,6 +489,8 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const tools=tenant.gatewayTools;
     const messages=tools&&state.providerMessages?tools.authorizedMessages(state.providerMessages):state.providerMessages;
     if(!messages)throw new Error('Complete provider context was not authorized');
+    state.providerRequestId=null;state.usage=null;state.finishReason=null;state.postflightText='';
+    state.providerCostMicrousd=null;state.customerChargeMicrousd=null;
     const entry=this.#catalogEntry(state.model); const resolved=tenant.pool
       ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key,state.reservation),credentialSource:'byok' as const}
       :this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
@@ -519,24 +521,20 @@ export class GovernedChatApplication implements ChatPipelineServices {
         cumulative+=text;
       }
       const finalUsage=usage??estimateUsage(request,cumulative);state.usage=finalUsage;this.#recordStateBilling(state,finalUsage);
-      yield {type:'usage',inputTokens:finalUsage.inputTokens,outputTokens:finalUsage.outputTokens,costUsd:(state.providerCostMicrousd??0)/1_000_000};
-    }catch(error){
-      if(state.providerRequestId!==null||usage!==null||cumulative.length>0){
-        const partialUsage=usage??estimateUsage(request,cumulative);state.usage=partialUsage;state.postflightText=cumulative;state.finishReason??='error';this.#recordStateBilling(state,partialUsage);
-      }
-      throw error;
-    }
-    finally {
+      yield {type:'usage',inputTokens:finalUsage.inputTokens,outputTokens:finalUsage.outputTokens,finishReason:state.finishReason??'stop',costUsd:(state.providerCostMicrousd??0)/1_000_000};
+    }finally {
       signal.removeEventListener('abort',relay);
       this.#aborters.delete(state.run.id);
       if(!providerFinished)controller.abort();
-      if(tenant.pool){
-        if(!state.usage&&(usage||cumulative||state.providerRequestId)){
-          state.usage=usage??estimateUsage(request,cumulative);
-          this.#recordStateBilling(state,state.usage);
-        }
-        tenant.pool.settle(state.usage?state.usage.inputTokens+state.usage.outputTokens:0,state.providerCostMicrousd??0);
+      // A gate can close the iterator without throwing into it. Price both exits before settlement.
+      if(state.providerCostMicrousd===null&&(state.providerRequestId!==null||usage||cumulative)){
+        // A finished tool call is already part of the text; an interrupted one only has its arguments so far.
+        const argumentsText=tools?[...tools.calls.values()].map(call=>call.function.arguments).join(''):'';
+        const estimate=estimateUsage(request,cumulative+argumentsText);
+        state.usage=usage?measuredUsage(usage.inputTokens,Math.max(usage.outputTokens,estimate.outputTokens),usage):estimate;
+        state.finishReason??='error';this.#recordStateBilling(state,state.usage);
       }
+      tenant.pool?.settle(state.usage?state.usage.inputTokens+state.usage.outputTokens:0,state.providerCostMicrousd??0);
     }
   }
 
@@ -557,11 +555,12 @@ export class GovernedChatApplication implements ChatPipelineServices {
   }
   async audit(tenant:TenantContext,run:ChatRun,outcome:'success'|'failure'|'denied',metadata:Readonly<Record<string,unknown>>):Promise<void>{const state=this.#state(tenant,run.id);this.#auditEvent(tenant,state,outcome==='success'?'chat.message_completed':'chat.message_stopped',outcome,metadata);state.pendingPersistence?.();state.pendingPersistence=null;const now=this.#now(),response=JSON.stringify({run:state.run,assistant:state.assistant,...(state.run.status==='failed'&&state.error?{error:state.error,...(state.failurePartialMessageId!==undefined?{partialMessageId:state.failurePartialMessageId}:{}),...(state.failureGateNotice?{gateNotice:state.failureGateNotice}:{})}:{})});this.#q.finishIdempotency.run(outcome==='success'?'completed':'failed',response,now,now,tenant.principal.tenantId,state.idempotencyId);}
   async getRun(tenant:TenantContext,id:string):Promise<ChatRun|null>{const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json)return(JSON.parse(saved.response_json) as {run:ChatRun}).run;const state=this.#runs.get(id);return state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId?state.run:null;}
-  async *replay(tenant:TenantContext,id:string,after:number,signal:AbortSignal){const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as DurableRunResponse,events=durableReplayEvents(id,response);for(let index=0;index<events.length;index++)if(index+1>after)yield{id:index+1,event:events[index]!};return;}const state=this.#runs.get(id);if(state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId){let cursor=after;while(!signal.aborted){const available=(this.#events.get(id)??[]).filter(item=>item.id>cursor);for(const item of available){if(signal.aborted)return;cursor=item.id;yield item;if(closesReplayStream(item.event))return;}
+  async *replay(tenant:TenantContext,id:string,after:number,signal:AbortSignal){const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as DurableRunResponse,events=durableReplayEvents(id,response);for(let index=0;index<events.length;index++)if(index+1>after)yield{id:index+1,event:events[index]!};return;}const state=this.#runs.get(id);if(state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId){const events=this.#events.get(id)??[];this.#events.set(id,events);let cursor=after;while(!signal.aborted){const available=events.filter(item=>item.id>cursor);for(const item of available){if(signal.aborted)return;cursor=item.id;yield item;if(closesReplayStream(item.event))return;}
+      if(this.#runs.get(id)!==state){if(events.some(item=>item.id>cursor))continue;return;}
       // Register before checking the buffer again. An event can arrive while the consumer handles the
       // last yield; the second check closes that lost-wakeup window without polling the database.
       let wake=()=>{};const pending=new Promise<void>(resolve=>{const finish=()=>{signal.removeEventListener('abort',finish);const waiters=this.#eventWaiters.get(id);waiters?.delete(finish);if(waiters?.size===0)this.#eventWaiters.delete(id);resolve();};wake=finish;const waiters=this.#eventWaiters.get(id)??new Set<()=>void>();waiters.add(finish);this.#eventWaiters.set(id,waiters);signal.addEventListener('abort',finish,{once:true});});
-      if(signal.aborted||(this.#events.get(id)??[]).some(item=>item.id>cursor))wake();
+      if(signal.aborted||events.some(item=>item.id>cursor))wake();
       await pending;
     }return;}throw new Error('Chat run was not found');}
   async cancel(tenant:TenantContext,id:string):Promise<'accepted'|'terminal'|'missing'>{const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as {run:ChatRun};if(['completed','failed','cancelled'].includes(response.run.status))return'terminal';}const state=this.#runs.get(id);if(!state||state.tenantId!==tenant.principal.tenantId||state.userId!==tenant.principal.userId)return'missing';if(['completed','failed','cancelled'].includes(state.run.status))return'terminal';state.cancelled=true;this.#aborters.get(id)?.abort();return'accepted';}

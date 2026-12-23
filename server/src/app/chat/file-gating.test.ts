@@ -214,6 +214,30 @@ test('a policy fingerprint change invalidates every direction-scoped warning con
   f.database.close();
 });
 
+for(const expiry of [false,true])test(expiry?'live replay ends on warning cleanup without a closing event':'live replay delivers a terminal event before ending',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture({waitingRunTtlMs:5}),tenant=f.primary.context,controller=new AbortController();
+  t.after(()=>{controller.abort();f.service.stop();f.database.close();});
+  const {run,outboundText}=await f.service.createRun(tenant,{content:'Replay',modelId:f.primary.modelId,clientRequestId:randomUUID()},'create',claim());
+  const replay=f.service.replay(tenant,run.id,expiry?1:0,controller.signal);
+  if(!expiry){
+    await f.service.persistEvent(tenant,run.id,1,{event:'run.created',data:{run}});
+    assert.equal((await replay.next()).value?.event.event,'run.created');
+  }
+  const pending=replay.next();
+  await new Promise(resolve=>setImmediate(resolve));
+  if(expiry){
+    f.setOutboundAction('warn');
+    await f.service.gate(tenant,{direction:'outbound',text:outboundText,runId:run.id},controller.signal);
+    await f.service.persistEvent(tenant,run.id,1,{event:'run.status',data:{runId:run.id,status:'awaiting_confirmation'}});
+    f.clock.now+=6;t.mock.timers.tick(5);
+  }else await f.service.persistEvent(tenant,run.id,2,{event:'run.failed',data:{runId:run.id,partialMessageId:null,error:{code:'INTERNAL_ERROR',message:'failed',retryable:false,requestId:tenant.requestId}}});
+  const result=await Promise.race([pending,new Promise<null>(resolve=>setImmediate(()=>resolve(null)))]);
+  assert.ok(result,'subscriber still waiting after cleanup');
+  if(expiry)assert.equal(result.done,true);
+  else{assert.equal(result.value?.event.event,'run.failed');assert.equal((await replay.next()).done,true);}
+});
+
 test('an unconfirmed warning expires to one durable terminal run across timer and restart',async()=>{
   const f=fixture({waitingRunTtlMs:5});f.setOutboundAction('warn');
   const prepared=await f.service.createRun(f.primary.context,{content:'Confirm this send',modelId:f.primary.modelId,clientRequestId:randomUUID()},'create',claim());

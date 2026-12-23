@@ -4,7 +4,8 @@ import { planStreamRelease, StreamProtectionAccumulator, type StreamReplacement 
 
 export interface ChatGateResult { readonly decisionId:string; readonly action:GateAction; readonly direction?:GateDirection; readonly protectedItemCount:number|null; readonly effectiveText:string; readonly replacements?:readonly StreamReplacement[]; readonly message:string; readonly confirmationToken?:string; readonly approvalId?:string; }
 export interface ChatReservation { readonly id:string; }
-export type ProviderChunk = {readonly type:'text';readonly text:string}|{readonly type:'reasoning';readonly text:string}|{readonly type:'usage';readonly inputTokens:number;readonly outputTokens:number;readonly costUsd:number};
+export type ProviderChunk = {readonly type:'text';readonly text:string}|{readonly type:'reasoning';readonly text:string}|{readonly type:'usage';readonly inputTokens:number;readonly outputTokens:number;readonly costUsd:number;readonly finishReason?:FinishReason};
+type FinishReason=NonNullable<Extract<StreamEvent,{event:'run.completed'}>['data']['finishReason']>;
 export interface ChatPipelineServices {
   createRun(tenant:TenantContext,input:ChatInput|RegenerateInput|EditResendInput,mode:'create'|'regenerate'|'edit-resend',idempotency:{key:string;requestHash:string;method:string;path:string}):Promise<{run:ChatRun;assistant:Message;providerRequest:unknown;outboundText:string;replay?:boolean}>;
   gate(tenant:TenantContext,input:{direction:GateDirection;text:string;runId:string},signal:AbortSignal):Promise<ChatGateResult>;
@@ -21,6 +22,14 @@ export interface ChatPipelineServices {
   cancel(tenant:TenantContext,id:string):Promise<'accepted'|'terminal'|'missing'>;
 }
 
+export function startReservationHeartbeat(services:ChatPipelineServices,tenant:TenantContext,run:ChatRun,reservation:ChatReservation,signal:AbortSignal,abort:()=>void):()=>void {
+  if(!services.heartbeatReservation||signal.aborted)return ()=>{};
+  const timer=setInterval(()=>{void services.heartbeatReservation!(tenant,run,reservation).catch(()=>abort());},60_000);
+  const stop=()=>{clearInterval(timer);signal.removeEventListener('abort',stop);};
+  signal.addEventListener('abort',stop,{once:true});
+  return stop;
+}
+
 // Both send paths must gate and audit the same output before releasing the final tail.
 export async function* streamAuthorized(
   services:ChatPipelineServices,tenant:TenantContext,
@@ -32,12 +41,13 @@ export async function* streamAuthorized(
     if(tenant.gatewayAuthorized&&!tenant.gatewayAuthorized()){
       throw Object.assign(new Error('Gateway assignment withdrawn'),{code:'GATE_BLOCKED'});
     }
+    let finishReason:FinishReason|undefined;
     let rawTail='',text='',index=0,lastType:'text'|'reasoning'='text',usage:UsageSummary|null=null;const protection=new StreamProtectionAccumulator<Awaited<ReturnType<typeof services.gate>>>();
     const notice=(result:Awaited<ReturnType<typeof services.gate>>,releasedCount:number):StreamEvent|null=>{
       const effective=protection.observe(result,releasedCount);return effective?{event:'gate.notice',data:{runId,direction:effective.direction??'inbound',action:effective.action,decisionId:effective.decisionId,protectedItemCount:effective.protectedItemCount,message:effective.message}}:null;
     };
     for await (const chunk of services.streamProvider(tenant,prepared.providerRequest,{preflightDecisionId:pre.decisionId,reservationId:reservation.id,effectiveText:pre.effectiveText},signal)) {
-      if (chunk.type==='usage') { usage={inputTokens:chunk.inputTokens,outputTokens:chunk.outputTokens,totalTokens:chunk.inputTokens+chunk.outputTokens,costUsd:chunk.costUsd,modelId:prepared.assistant.modelId!,provider:prepared.assistant.provider!,budgetWarnings:[]}; continue; }
+      if (chunk.type==='usage') { finishReason=chunk.finishReason;usage={inputTokens:chunk.inputTokens,outputTokens:chunk.outputTokens,totalTokens:chunk.inputTokens+chunk.outputTokens,costUsd:chunk.costUsd,modelId:prepared.assistant.modelId!,provider:prepared.assistant.provider!,budgetWarnings:[]}; continue; }
       // One holdback buffer once served both
       // kinds, so reasoning and answer were concatenated and then cut by code-point count instead of
       // at the boundary between them, and the model's chain-of-thought was persisted as its reply.
@@ -63,7 +73,7 @@ export async function* streamAuthorized(
     await services.audit(tenant,prepared.run,'success',{inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,costUsdMicros:Math.round(usage.costUsd*1_000_000),...(confirmedWarning?{confirmedWarning:true}:{})});
     if (tail) yield delta(lastType,runId,messageId,index++,tail);
     yield {event:'usage.summary',data:{runId,usage}};
-    yield {event:'run.completed',data:{runId,conversationId:prepared.run.conversationId,message:completed,usage}};
+    yield {event:'run.completed',data:{runId,conversationId:prepared.run.conversationId,message:completed,usage,...(finishReason?{finishReason}:{})}};
 }
 
 function delta(kind:'text'|'reasoning',runId:string,messageId:string,index:number,text:string):StreamEvent {
