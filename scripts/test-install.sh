@@ -404,11 +404,36 @@ grep -Fxq 'COMPOSE_PROJECT_NAME=repo' "$test_dir/repo/.env"
 [ "$(stat -c '%a' "$test_dir/repo/.env")" = 600 ]
 ! find "$test_dir/repo" -maxdepth 1 -name '.env.tmp.*' -print -quit | grep -q . || { printf '%s\n' 'installer left a temporary secret file' >&2; exit 1; }
 [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile")" = 644 ] || { printf '%s\n' 'installer left the Caddyfile unreadable by Caddy' >&2; exit 1; }
-for caddyfile_mode in 600 640; do
-  chmod "$caddyfile_mode" "$test_dir/repo/infra/Caddyfile"
-  PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >/dev/null
-  [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile")" = 644 ] ||
-    { printf 'safe Compose wrapper left a mode-%s Caddyfile unreadable by Caddy\n' "$caddyfile_mode" >&2; exit 1; }
+mkdir "$test_dir/refuse-mode"
+cat > "$test_dir/refuse-mode/chmod" <<'SH'
+#!/usr/bin/env sh
+case "$2" in */infra/Caddyfile) exit 1 ;; esac
+exec /bin/chmod "$@"
+SH
+chmod +x "$test_dir/refuse-mode/chmod"
+fixture_domain=$(sed -n 's/^APP_DOMAIN=//p' "$test_dir/repo/.env")
+fixture_email=$(sed -n 's/^ACME_EMAIL=//p' "$test_dir/repo/.env")
+fixture_admin=$(sed -n 's/^Admin email: //p' "$test_dir/output")
+for entry in install.sh scripts/compose.sh; do
+  args=(version)
+  if [ "$entry" = install.sh ]; then
+    args=(--yes --domain "$fixture_domain" --email "$fixture_email" --workspace-name 'Test Workspace' --admin-email "$fixture_admin")
+  fi
+  for caddyfile_mode in 600 640 666 604; do
+    chmod "$caddyfile_mode" "$test_dir/repo/infra/Caddyfile"
+    PATH="$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null
+    [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile")" = 644 ] ||
+      { printf '%s failed to change the Caddyfile from %s to 644\n' "$entry" "$caddyfile_mode" >&2; exit 1; }
+    [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile.cloudflare-tunnel")" = 600 ]
+  done
+  # An account without chmod permission can still use an already-correct Caddyfile.
+  PATH="$test_dir/refuse-mode:$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null
+  chmod 666 "$test_dir/repo/infra/Caddyfile"
+  if PATH="$test_dir/refuse-mode:$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null 2>"$test_dir/mode.err"; then
+    printf '%s continued after chmod failed\n' "$entry" >&2; exit 1
+  fi
+  grep -Fq 'chmod 644 infra/Caddyfile' "$test_dir/mode.err"
+  chmod 644 "$test_dir/repo/infra/Caddyfile"
 done
 [ "$(stat -c '%a' "$test_dir/repo/.env")" = 600 ]
 mv "$test_dir/repo/infra/Caddyfile" "$test_dir/Caddyfile.saved"

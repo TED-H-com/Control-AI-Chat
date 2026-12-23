@@ -59,9 +59,12 @@ writes `.env` as root with mode 600, and the scripts then stop for any other acc
   `infra/Caddyfile.cloudflare-tunnel` to mode 644. These two files contain no secrets.
 - **Docker user namespaces.** With `userns-remap`, root in the Caddy container maps to an
   unprivileged host ID and cannot override file modes on the checkout. Mode 644 on the Caddyfile
-  lets that root read it. With rootless Docker, the account that runs the daemon must own the
-  deployment directory and perform every operation. The repository's tests do not run against
-  either daemon mode.
+  lets that root read it. The remapped root also needs to traverse (`o+x`) the `infra` directory,
+  the deployment directory and all its parents to reach the bind mount source. A home directory
+  at mode 700 can leave Caddy restarting with `permission denied`, especially on older runtimes.
+  The scripts leave directory modes unchanged. With rootless Docker, the account that runs the
+  daemon must own the deployment directory and perform every operation. The repository's tests
+  do not run against either daemon mode.
 
 ## The short path
 
@@ -316,7 +319,8 @@ the build. Keep `.env` at mode 600.
 
 If the Caddy container keeps restarting and its log shows `open /etc/caddy/Caddyfile: permission
 denied`, run `scripts/compose.sh up -d` as the deployment account. The wrapper sets the selected
-Caddyfile to mode 644 before it starts Compose.
+Caddyfile to mode 644 before it starts Compose. With `userns-remap`, also check directory traversal
+as described in [Accounts and file modes](#accounts-and-file-modes).
 
 ## Lost access
 

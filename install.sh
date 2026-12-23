@@ -545,15 +545,17 @@ if [ -e "$repo_dir/.git" ] && command -v git >/dev/null 2>&1; then
   vcs_ref=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
     die 'build: this Git checkout does not have a resolvable HEAD commit'
 fi
-# Caddy reads its bind-mounted Caddyfile as root inside the container. With userns-remap or
-# rootless Docker, that root cannot override the mode of a host file owned by an account outside
-# its user namespace, so a checkout made under umask 077 or 027 would stop Caddy from starting.
-# The tracked Caddyfiles contain no secrets.
+# With userns-remap, Caddy's container root needs read access as an unprivileged host ID.
+# The tracked Caddyfiles contain no secrets. Only the owner should be able to write them.
 caddyfile=infra/Caddyfile
 [ "$cloudflare_tunnel" -eq 0 ] || caddyfile=infra/Caddyfile.cloudflare-tunnel
 [ -f "$repo_dir/$caddyfile" ] && [ ! -L "$repo_dir/$caddyfile" ] ||
   die "start: $caddyfile is missing or is not a regular file"
-chmod 644 "$repo_dir/$caddyfile" || die "start: could not set mode 644 on $caddyfile for Caddy"
+caddyfile_mode=$(stat -c '%a' "$repo_dir/$caddyfile") || die "start: could not read the mode of $caddyfile"
+if [ "$caddyfile_mode" != 644 ]; then
+  chmod 644 "$repo_dir/$caddyfile" ||
+    die "start: could not set mode 644 on $caddyfile. Run 'chmod 644 $caddyfile' as its owner from the deployment directory."
+fi
 APP_VERSION=$release_version VCS_REF=$vcs_ref docker compose build || die 'build: docker compose build failed'
 docker compose up -d --no-build || die 'start: docker compose up failed'
 

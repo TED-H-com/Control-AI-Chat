@@ -86,12 +86,14 @@ if [ -e "$repo_dir/.git" ]; then
 fi
 export APP_VERSION=$release_version VCS_REF=$vcs_ref
 
-# An upgrade under umask 077 or 027 can rewrite the Caddyfile without read access for others.
-# Caddy then fails to start under userns-remap or rootless Docker; see install.sh.
+# An upgrade can change the Caddyfile mode. With userns-remap, Caddy's container root
+# needs read access as an unprivileged host ID. Only the owner should have write access.
 [ -f "$repo_dir/$caddyfile" ] && [ ! -L "$repo_dir/$caddyfile" ] ||
   die "$caddyfile is missing or is not a regular file"
-if [ -z "$(find "$repo_dir/$caddyfile" -perm -0004 -print)" ]; then
-  chmod 644 "$repo_dir/$caddyfile" || die "could not set mode 644 on $caddyfile for Caddy"
+caddyfile_mode=$(stat -c '%a' "$repo_dir/$caddyfile") || die "could not read the mode of $caddyfile"
+if [ "$caddyfile_mode" != 644 ]; then
+  chmod 644 "$repo_dir/$caddyfile" ||
+    die "could not set mode 644 on $caddyfile. Run 'chmod 644 $caddyfile' as its owner from the deployment directory."
 fi
 
 cd "$repo_dir"
