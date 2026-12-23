@@ -14,6 +14,12 @@ function windows(now:number){
   const date=new Date(now).toISOString();
   return {lifetime:'lifetime',month:date.slice(0,7),day:date.slice(0,10)};
 }
+// Reservations belong to the UTC month of dispatch, even if settlement crosses midnight.
+const pending=new Map<string,number>();
+const pendingKey=(slot:Upstream,now:number)=>JSON.stringify([slot.tenantId,slot.id,windows(now).month]);
+export function readPendingMicros(slot:Upstream,now:number):number{
+  return pending.get(pendingKey(slot,now))??0;
+}
 export function readUsage(db:Database.Database,slot:Upstream,now:number):Usage{
   return db.prepare<[string,string,string],Usage>(`SELECT used,tokens,cost_micros costMicros FROM gateway_windows
     WHERE tenant_id=? AND upstream_id=? AND window=?`).get(slot.tenantId,slot.id,windows(now)[slot.period??'lifetime'])
@@ -50,9 +56,9 @@ export function createPool(db:Database.Database,upstreams:Upstream[],revision=0,
       ||cost>(slot.costLimitMicros??Infinity)-usage.costMicros)return;
     const periods=Object.values(windows(now));
     for(const period of periods)increment.run(slot.tenantId,slot.id,period,tokens,cost);
-    return db.transaction((actualTokens:number,actualCost:number)=>{
+    return {key:pendingKey(slot,now),cost,settle:db.transaction((actualTokens:number,actualCost:number)=>{
       for(const period of periods)adjust.run(actualTokens-tokens,actualCost-cost,slot.tenantId,slot.id,period);
-    });
+    })};
   });
   return (grant:PoolGrant)=>{
     if(grant.upstreams===undefined)return undefined;
@@ -79,8 +85,17 @@ export function createPool(db:Database.Database,upstreams:Upstream[],revision=0,
           while(candidates.length){
             const index=grant.strategy==='random'?randomInt(candidates.length):0;
             const slot=candidates.splice(index,1)[0]!;
-            adjustment=claim.immediate(slot,keyId,allowance);
-            if(adjustment)return slot.client;
+            const reserved=claim.immediate(slot,keyId,allowance);
+            if(!reserved)continue;
+            const {key,cost,settle}=reserved;
+            pending.set(key,(pending.get(key)??0)+cost);
+            adjustment=(tokens,actual)=>{
+              settle(tokens,actual);
+              const remaining=(pending.get(key)??0)-cost;
+              if(remaining>0)pending.set(key,remaining);
+              else pending.delete(key);
+            };
+            return slot.client;
           }
           exhausted=true;
           throw new Error('Gateway quota exhausted');

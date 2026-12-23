@@ -154,7 +154,8 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     const pool=grant.assignment?.(body.model,p.sessionId);
     const tenant:TenantContext={gatewayAuthorized:c.get('access').gatewayAuthorized,gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
-    const response=await runs.request('/chat/runs',{method:'POST',signal:AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]),
+    const signal=AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]);
+    const response=await runs.request('/chat/runs',{method:'POST',signal,
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
       body:JSON.stringify({modelId:body.model,mode:'single',fileIds:body.fileIds,content:body.messages.at(-1).content,clientRequestId:requestId})
     },{tenant});
@@ -165,27 +166,36 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
     }
     const reader=response.body.getReader();
+    const cancelReader=()=>{void reader.cancel().catch(()=>{})};
+    if(signal.aborted)cancelReader();
+    else signal.addEventListener('abort',cancelReader,{once:true});
+    function release(){signal.removeEventListener('abort',cancelReader);reader.releaseLock()}
     const decoder=new TextDecoder();
     const meta={id:'chatcmpl-'+requestId,created:Math.floor(Date.now()/1000),model:body.model};
     type Completed=Extract<StreamEvent,{event:'run.completed'}>['data'];
     let completion:Completed|undefined,denied=false,budget=false;
-    async function consume(emit?:(data:unknown)=>void){
+    async function consume(emit?:(data:unknown)=>void,untilOutput=false){
       // The internal chat route emits one complete SSE frame per enqueue.
       for(;;){
         const item=await reader.read();
         if(item.done)break;
         const frame=decoder.decode(item.value);
         const event=frame.match(/\nevent: ([^\n]+)\n/)?.[1];
-        if(event==='gate.notice')denied=true;
-        if(event==='run.failed'&&frame.includes('"BUDGET_HARD_LIMIT"'))budget=true;
-        if(event==='run.failed'&&frame.includes('"GATE_BLOCKED"'))denied=true;
-        if(event==='run.completed')completion=JSON.parse(frame.split('\ndata: ')[1]!) as Completed;
-        if(event==='assistant.delta'&&emit){
-          const {text}=JSON.parse(frame.split('\ndata: ')[1]!);
-          emit({content:text});
-        }
+        if(!event)continue;
+        const data=JSON.parse(frame.split('\ndata: ')[1]!);
+        if(event==='run.status'&&(data.status==='awaiting_confirmation'||data.status==='awaiting_approval'))denied=true;
+        if(event==='run.failed'&&data.error.code==='BUDGET_HARD_LIMIT')budget=true;
+        if(event==='run.failed'&&data.error.code==='GATE_BLOCKED')denied=true;
+        if(event==='run.completed')completion=data as Completed;
+        if(event==='assistant.delta')emit?.({content:data.text});
+        if(untilOutput&&(event==='assistant.delta'||completion))break;
       }
       return completion;
+    }
+    function finish({finishReason}:Completed){
+      if(finishReason==='unknown'||finishReason==='error')return null;
+      if(tools?.calls.size)return 'tool_calls';
+      return finishReason==='length'||finishReason==='content_filter'?finishReason:'stop';
     }
     function usage({usage:u}:Completed){
       return {prompt_tokens:u.inputTokens,completion_tokens:u.outputTokens,total_tokens:u.totalTokens};
@@ -194,7 +204,20 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
       if(budget)return error('Budget limit exceeded');
       return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
     }
+    function refused(){
+      const status=budget||pool?.exhausted?429:denied?403:502;
+      const retry=response.headers.get('Retry-After');
+      if(status===429&&retry)c.header('Retry-After',retry);
+      return c.json(failure(),status);
+    }
     if(body.stream){
+      let first:unknown;
+      // Commit the event stream only once there is output or a usable completion, so a request that
+      // fails before producing anything is answered with an HTTP status instead of an in-stream error.
+      try{
+        const result=await consume(delta=>{first=delta},true);
+        if(!first&&(!result||!finish(result))){release();return refused()}
+      }catch{disconnect.abort();release();return refused()}
       const encoder=new TextEncoder();
       let cancelled=false;
       return new Response(new ReadableStream<Uint8Array>({
@@ -203,19 +226,20 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
             if(!cancelled)controller.enqueue(encoder.encode('data: '+(value==='[DONE]'?value:JSON.stringify(value))+'\n\n'));
           };
           const chunk=(delta:unknown,done?:Completed)=>send({...meta,object:'chat.completion.chunk',
-            choices:[{index:0,delta,finish_reason:done?(tools?.calls.size?'tool_calls':'stop'):null}],...(done?{usage:usage(done)}:{})});
+            choices:[{index:0,delta,finish_reason:done?finish(done):null}],...(done?{usage:usage(done)}:{})});
           try{
             chunk({role:'assistant'});
+            if(first)chunk(first);
             const result=await consume(delta=>chunk(delta));
-            if(result){
+            if(result&&finish(result)){
               if(tools?.calls.size)chunk({tool_calls:[...tools.calls.values()].map((call,index)=>({...call,index}))});
               chunk({},result);
             }
             else send(failure());
-          }catch{send(error('Chat failed'))}
+          }catch{disconnect.abort();send(error('Chat failed'))}
           finally{
             if(!cancelled){send('[DONE]');controller.close()}
-            reader.releaseLock();
+            release();
           }
         },
         cancel(){cancelled=true;disconnect.abort()}
@@ -223,10 +247,11 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
     }
     try{
       const result=await consume();
-      if(!result)return c.json(failure(),budget||pool?.exhausted?429:denied?403:502);
-      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:tools?.calls.size?'tool_calls':'stop',
+      if(!result||!finish(result))return refused();
+      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:finish(result),
         message:{role:'assistant',content:result.message.content,...(tools?.calls.size?{tool_calls:[...tools.calls.values()]}:{})}}],usage:usage(result)});
-    }finally{reader.releaseLock()}
+    }catch{disconnect.abort();return refused()}
+    finally{release()}
   });
   app.route(base,api);
 }

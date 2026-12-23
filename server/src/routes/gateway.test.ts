@@ -10,7 +10,7 @@ import type { ChatPipelineServices } from './chat.js';
 import type { RequestPrincipal,TenantId } from '../shared/api.js';
 import { mountGateway } from './gateway.js';
 
-test('program keys are shown once, checked against live permissions and revocable',async()=>{
+test('program keys are shown once, checked against live permissions and revocable',async t=>{
   const tenantId=randomUUID() as TenantId,userId=randomUUID();
   provisionTenant(db,{tenantId,ownerUserId:userId,slug:'gateway-'+userId.slice(0,8),tenantName:'Gateway',
     ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
@@ -39,8 +39,8 @@ test('program keys are shown once, checked against live permissions and revocabl
   assert.match(token,/^gw_/);
   assert.ok(!(await (await app.request(path)).text()).includes(token));
   assert.ok(!JSON.stringify(db.prepare('SELECT * FROM gateway_keys WHERE id=?').get(id)).includes(token));
-  const send=(key:string,model='m')=>app.request('/api/gateway/v1/chat/completions',{method:'POST',
-    headers:{Authorization:'Bearer '+key},body:JSON.stringify({model,messages:[{role:'user',content:'hello'}]})});
+  const send=(key:string,model='m',stream=false)=>app.request('/api/gateway/v1/chat/completions',{method:'POST',
+    headers:{Authorization:'Bearer '+key},body:JSON.stringify({model,stream,messages:[{role:'user',content:'hello'}]})});
   assert.equal((await send('wrong')).status,401);
   assert.equal((await send(token,'unlisted')).status,403);
   const result=await send(token);
@@ -55,10 +55,37 @@ test('program keys are shown once, checked against live permissions and revocabl
   assert.match(sse.headers.get('Content-Type')??'',/^text\/event-stream/);
   const chunks=(await sse.text()).trim().split('\n\n');
   assert.equal(chunks.pop(),'data: [DONE]');
+  assert.match(chunks[0]!,/"role":"assistant"/);
+  assert.match(chunks.at(-1)!,/"finish_reason":"stop"/);
   assert.ok(chunks.some(line=>line.includes('"content":"hello"')));
   assert.ok(chunks.at(-1)?.includes('"total_tokens":3'));
   assert.ok(chunks.every(line=>!line.includes('run.created')&&!line.includes(token)));
   assert.deepEqual((await result.json() as any).choices[0].message,{role:'assistant',content:'hello'});
+  for(const stream of [false,true])await t.test(`masking does not turn a provider outage into a denial with stream=${stream}`,async sub=>{
+    sub.mock.method(chat,'gate',async(_tenant:unknown,input:{direction:string;text:string})=>({
+      action:input.direction==='outbound'?'mask':'allow',decisionId:'d',effectiveText:input.text
+    }));
+    sub.mock.method(chat,'streamProvider',async function*(){
+      yield{type:'text',text:'a'.repeat(3000)};
+      throw new Error('provider unavailable');
+    });
+    const response=await send(token,'m',stream);
+    assert.equal(response.status,stream?200:502);
+    const body=await response.text();
+    if(stream)assert.match(body,/"content":"aaa/);
+    assert.match(body,/"message":"Chat failed"/);
+  });
+  for(const action of ['block','warn','require_approval'])await t.test(`gateway denies policy stop ${action}`,async sub=>{
+    sub.mock.method(chat,'gate',async()=>({action,decisionId:'d'}));
+    assert.equal((await send(token)).status,403);
+  });
+  for(const blocked of [true,false])await t.test(`streaming returns HTTP ${blocked?403:502} before output`,async sub=>{
+    if(blocked)sub.mock.method(chat,'gate',async()=>({action:'block',decisionId:'d'}));
+    else sub.mock.method(chat,'streamProvider',async function*(){throw new Error('provider unavailable')});
+    const response=await send(token,'m',true);
+    assert.equal(response.status,blocked?403:502);
+    assert.deepEqual(await response.json(),{error:{type:'gateway_error',message:blocked?'Policy intervention required':'Chat failed'}});
+  });
   active=false;
   assert.equal((await send(token)).status,401);
   active=true;
@@ -100,8 +127,8 @@ test('real governed run uses the granted provider pool and atomically exhausts p
     grants:[{id:'pool',tenantId,userId,models:[model],upstreams:['SECOND','FIRST'],strategy:'priority'}]}});
   const issued=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"pool"}'});
   const {token}=await issued.json() as {token:string};
-  const send=()=>app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
-    body:JSON.stringify({model,messages:[{role:'system',content:'Be concise'},{role:'user',content:'Earlier turn'},{role:'assistant',content:'Earlier answer'},{role:'user',content:'Hello world'}]})});
+  const send=(stream=false)=>app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
+    body:JSON.stringify({model,stream,messages:[{role:'system',content:'Be concise'},{role:'user',content:'Earlier turn'},{role:'assistant',content:'Earlier answer'},{role:'user',content:'Hello world'}]})});
   const first=await send();
   assert.equal(first.status,200,await first.text());
   assert.match(payloads[0]!,/Earlier turn/);
@@ -109,6 +136,11 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   assert.match(payloads[0]!,/Be concise/);
   const rest=await Promise.all([send(),send()]);
   assert.deepEqual(rest.map(r=>r.status).sort(),[200,429]);
+  await t.test('streaming returns HTTP 429 JSON on pool exhaustion',async()=>{
+    const response=await send(true);
+    assert.equal(response.status,429);
+    assert.deepEqual(await response.json(),{error:{type:'gateway_error',message:'Gateway quota exhausted'}});
+  });
   assert.deepEqual(seen,['Bearer test-fixture-FIRST','Bearer test-fixture-SECOND']);
   assert.ok(!(await (await app.request('/api/v1/gateway/keys')).text()).includes('FIRST'));
   const logs:string[]=[];
@@ -146,7 +178,7 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   const toolApp=new Hono<RouteEnv>();
   toolApp.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
   mountGateway(toolApp,{db,principal,chat:services.chat,forTenant,config:{
-    upstreams:[{id:'TOOL',provider:'openai',tenantId,quota:4,priority:1}],
+    upstreams:[{id:'TOOL',provider:'openai',tenantId,quota:10,priority:1}],
     grants:[{id:'fn',tenantId,userId,models:[model],upstreams:['TOOL'],modules:['chat','tools']}]}});
   const issueFn=await toolApp.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"fn"}'});
   const fnToken=(await issueFn.json() as {token:string}).token;
@@ -164,11 +196,39 @@ test('real governed run uses the granted provider pool and atomically exhausts p
   assert.match(payloads.at(-1)!,/Sunny/);
   const streamed=await ask([question],true);
   assert.match(await streamed.text(),/"finish_reason":"tool_calls"/);
+  for(const reason of ['length','content_filter','unknown'])for(const stream of [false,true]){
+    await t.test(`gateway reports ${reason} with stream=${stream}`,async sub=>{
+      const frames:unknown[]=[{type:'response.output_text.delta',delta:'partial'}];
+      if(reason!=='unknown')frames.push({type:'response.incomplete',response:{incomplete_details:{reason:reason==='length'?'max_output_tokens':reason}}});
+      sub.mock.method(globalThis,'fetch',async()=>new Response(frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}}));
+      const response=await toolApp.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+fnToken},
+        body:JSON.stringify({model,messages:[question],stream})});
+      assert.equal(response.status,reason==='unknown'&&!stream?502:200);
+      const body=await response.text();
+      if(reason==='unknown'){
+        assert.match(body,/"message":"Chat failed"/);
+        assert.doesNotMatch(body,/"finish_reason":"stop"/);
+      }else assert.match(body,new RegExp('"finish_reason":"'+reason+'"'));
+      if(stream)assert.ok(body.trim().endsWith('data: [DONE]'));
+    });
+  }
+  await t.test('an interrupted tool call bills accumulated arguments without provider usage',async sub=>{
+    const frames=[
+      {type:'response.output_item.added',output_index:0,item:{type:'function_call',name:'weather',call_id:'call_partial'}},
+      {type:'response.function_call_arguments.delta',output_index:0,delta:'x'.repeat(3000)},
+      {type:'response.failed'}
+    ];
+    sub.mock.method(globalThis,'fetch',async()=>new Response(frames.map(frame=>'data: '+JSON.stringify(frame)+'\n\n').join(''),{headers:{'Content-Type':'text/event-stream'}}));
+    const tokens=()=>db.prepare("SELECT tokens FROM gateway_windows WHERE tenant_id=? AND upstream_id='TOOL' AND window='lifetime'").pluck().get(tenantId) as number;
+    const before=tokens();
+    assert.equal((await ask([question])).status,502);
+    assert.ok(tokens()-before>=1000,`only ${tokens()-before} tokens settled`);
+  });
   delete process.env.AI_GATEWAY_KEY_TOOL;
   for(const {id} of upstreams)delete process.env['AI_GATEWAY_KEY_'+id];
 });
 
-test('delegated tenant owners rotate assignments with revision checks and cannot transfer live tokens',async()=>{
+test('delegated tenant owners rotate assignments with revision checks and cannot transfer live tokens',async t=>{
   const tenantId=randomUUID() as TenantId,userId=randomUUID();
   provisionTenant(db,{tenantId,ownerUserId:userId,slug:'admin-'+userId.slice(0,8),tenantName:'Gateway',
     ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
@@ -211,11 +271,32 @@ test('delegated tenant owners rotate assignments with revision checks and cannot
   assert.equal((await save([],2)).status,200);
   assert.equal((await save([grant],3)).status,200);
   assert.equal((await models()).status,401);
+  await t.test('a disabled grant model stays unavailable while a quota edit preserves its key',async sub=>{
+    setTenantProviderCredential(db,{tenantId,provider:'openai',secret:randomUUID(),key:new Uint8Array(32)});
+    const other=snapshot.models.find((m:any)=>m.provider==='openai'&&m.id!==model).id;
+    const both={...grant,models:[model,other]};
+    assert.equal((await save([both],4)).status,200);
+    const key=await app.request(keys,{method:'POST',body:JSON.stringify({grant:grant.id})});
+    const {token}=await key.json() as {token:string};
+    const send=(model:string)=>app.request('/api/gateway/v1/chat/completions',{method:'POST',
+      headers:{Authorization:'Bearer '+token},body:JSON.stringify({model,messages:[{role:'user',content:'hello'}]})});
+    const dispatch=sub.mock.method(globalThis,'fetch',async()=>new Response('data: {"type":"response.output_text.delta","delta":"hi"}\n\ndata: {"type":"response.completed"}\n\n',{headers:{'Content-Type':'text/event-stream'}}));
+    assert.equal((await send(model)).status,200);
+    db.prepare('UPDATE model_catalog SET enabled=0 WHERE tenant_id=? AND id=?').run(tenantId,model);
+    assert.equal((await send(model)).status,422);
+    assert.equal(dispatch.mock.callCount(),1);
+    assert.equal((await save([{...both,models:[other,randomUUID()]}],5)).status,400);
+    const saved=await save([both],5,[{...upstream,quota:6}]);
+    assert.equal(saved.status,200);
+    assert.equal((await send(model)).status,422);
+    assert.equal((await send(other)).status,200);
+    assert.equal(dispatch.mock.callCount(),2);
+  });
 });
 
 import { createPool,readUsage } from './gateway-pool.js';
 
-test('in-flight allowances count across keys, settle once against dispatch time and reset at UTC boundaries',()=>{
+test('in-flight allowances count across keys, settle once against dispatch time and reset at UTC boundaries',async t=>{
   const tenantId=randomUUID() as TenantId,userId=randomUUID(),id='LIMIT';
   provisionTenant(db,{tenantId,ownerUserId:userId,slug:'limit-'+userId.slice(0,8),tenantName:'Quota',
     ownerEmail:'owner@'+userId+'.example',ownerDisplayName:'Owner',passwordHash:'unused',now:Date.now()});
@@ -249,6 +330,28 @@ test('in-flight allowances count across keys, settle once against dispatch time 
   claim(10,20).settle(1,2);
   assert.equal(readUsage(db,{...slot,period:'month'},now).used,1);
   assert.equal(readUsage(db,{...slot,period:'lifetime'},now).used,3);
+  await t.test('monthly billing snapshots pending and settled costs before fetching the statement',async sub=>{
+    const app=new Hono<RouteEnv>(),owner=principal(userId,tenantId,randomUUID())!;
+    app.use('/api/v1/*',async(c,next)=>{c.set('principal',owner);await next()});
+    mountGateway(app,{db,chat:services.chat,principal,forTenant,config:{adminTenants:[tenantId],grants:[],upstreams:[slot]}});
+    sub.mock.method(Date,'now',()=>now);
+    process.env.AI_GATEWAY_BILLING_TOKEN_LIMIT=randomUUID();
+    process.env.AI_GATEWAY_BILLING_KEY_ID_LIMIT=id;
+    sub.after(()=>{delete process.env.AI_GATEWAY_BILLING_TOKEN_LIMIT;delete process.env.AI_GATEWAY_BILLING_KEY_ID_LIMIT});
+    const pending=claim(5,40);
+    sub.mock.method(globalThis,'fetch',async()=>{
+      pending.settle(2,7);
+      return Response.json({data:[],has_more:false});
+    });
+    const snapshot=async()=>{
+      const response=await app.request('/api/v1/gateway/admin/billing/'+id);
+      assert.equal(response.status,200);
+      const {asOf,localMicros,pendingMicros,differenceMicros}=await response.json() as any;
+      return {asOf,localMicros,pendingMicros,differenceMicros};
+    };
+    assert.deepEqual(await snapshot(),{asOf:now,localMicros:2,pendingMicros:40,differenceMicros:-2});
+    assert.deepEqual(await snapshot(),{asOf:now,localMicros:9,pendingMicros:0,differenceMicros:-9});
+  });
 });
 
 for(const scope of ['user','group'] as const){
@@ -274,16 +377,16 @@ for(const scope of ['user','group'] as const){
     mountGateway(app,{db,principal,chat:services.chat,forTenant,config:{
       grants:[{id:'cap',userId,tenantId,models:[model],upstreams:['CAP']}],
       upstreams:[{id:'CAP',tenantId,provider:'openai',priority:1,quota:5}]}});
-    async function send(){
+    async function send(stream=false){
       const key=await app.request('/api/v1/gateway/keys',{method:'POST',body:'{"grant":"cap"}'});
       const {token}=await key.json() as {token:string};
       return app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
-        body:JSON.stringify({model,messages:[{role:'user',content:'Please prepare a simple meeting agenda for the entire week.'}]})});
+        body:JSON.stringify({model,stream,messages:[{role:'user',content:'Please prepare a simple meeting agenda for the entire week.'}]})});
     }
-    const first=await send();
+    const first=await send(scope==='user');
     assert.equal(first.status,429);
     assert.match(await first.text(),/budget/i);
-    const second=await send();
+    const second=await send(true);
     assert.equal(second.status,429);
     assert.ok(Number(second.headers.get('retry-after'))>0);
     assert.equal(fetch.mock.callCount(),0);

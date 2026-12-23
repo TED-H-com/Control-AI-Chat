@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
 import type { RequestPrincipal } from '../shared/api.js';
 import type { RouteEnv } from './types.js';
-import { readUsage,createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
+import { readPendingMicros,readUsage,createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
 
 export interface Grant extends PoolGrant {id:string;tenantId:string;userId:string;models:string[];
   modules?:('models'|'chat'|'files'|'tools')[];
@@ -42,6 +42,7 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
   const slots=(tenantId:string)=>(config.upstreams??[]).filter(s=>s.tenantId===tenantId);
   const members=db.prepare<[string],{id:string;name:string}>("SELECT id,display_name name FROM users WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY name");
   const catalog=db.prepare<[string],{id:string;name:string;provider:string}>('SELECT id,display_name name,provider_key provider FROM model_catalog WHERE tenant_id=? AND enabled=1 ORDER BY name');
+  const grantModels=db.prepare<[string],{id:string;provider:string}>('SELECT id,provider_key provider FROM model_catalog WHERE tenant_id=?');
   const keys=db.prepare('SELECT id,user_id userId,grant_id grantId FROM gateway_keys WHERE tenant_id=?');
   const cache=new Map<string,{revision:number;entries:ReturnType<typeof compile>}>();
   const allowedSlots=(tenantId:string,policy:Policy)=>{
@@ -77,7 +78,9 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     if(!Array.isArray(body.grants)||body.grants.length>500||!Array.isArray(body.upstreams)
       ||!allowedSlots(tenantId,body)||body.upstreams.length!==slots(tenantId).length)throw new Error();
     const users=new Set(members.all(tenantId).map(u=>u.id));
-    const models=catalog.all(tenantId);
+    // A grant may keep a model that was disabled later: dispatch still refuses it, and an unrelated
+    // quota edit must not fail because of it.
+    const models=grantModels.all(tenantId);
     for(const slot of body.upstreams){
       if(Object.keys(slot).some(k=>!['id','tenantId','provider','priority','quota','period','tokenLimit','costLimitMicros'].includes(k)))throw new Error();
     }
@@ -112,10 +115,11 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     if(!slot)return c.json({error:{message:'Unknown upstream'}},404);
     const now=Date.now();
     try{
+      const pendingMicros=readPendingMicros(slot,now);
+      const localMicros=Math.max(0,readUsage(db,{...slot,period:'month'},now).costMicros-pendingMicros);
       const statement=await providerStatement(slot,now);
       if(!statement)return c.json({error:{message:'No billing connection'}},409);
-      const localMicros=readUsage(db,{...slot,period:'month'},now).costMicros;
-      return c.json({...statement,localMicros,differenceMicros:statement.spentMicros-localMicros,asOf:now});
+      return c.json({...statement,localMicros,pendingMicros,differenceMicros:statement.spentMicros-localMicros,asOf:now});
     }catch{return c.json({error:{message:'Statement unavailable'}},502)}
   });
   app.put(path,async c=>{
