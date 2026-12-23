@@ -22,7 +22,7 @@ export function createAssistantDraftAdapter(deps:{
       const principal=request.tenant.principal;
       try{
         return await idempotency.executeDispatched(operation,request,async()=>{
-          const draft=await deps.draftFromUrl({url:input.url as string,modelCatalogId:input.modelCatalogId as string,subject:{tenantId:principal.tenantId,userId:principal.userId,groupIds:[],roles:principal.roles},requestId:request.requestId});
+          const draft=await deps.draftFromUrl({reauthorize:request.tenant!.reauthorize,url:input.url as string,modelCatalogId:input.modelCatalogId as string,subject:{tenantId:principal.tenantId,userId:principal.userId,groupIds:[],roles:principal.roles},requestId:request.requestId});
           return()=>({status:200,body:draft});
         });
       }catch(error){

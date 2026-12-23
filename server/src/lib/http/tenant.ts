@@ -4,6 +4,8 @@ import { forTenant, type TenantDb } from '../db.js';
 import { apiError } from './errors.js';
 
 export interface TenantContext {
+  /** Recheck the authenticated identity and route grants before committing a write. */
+  readonly reauthorize?:()=>void;
   readonly gatewayAuthorized?:()=>boolean;
   readonly gatewayTools?:import('../../routes/gateway-tools.js').GatewayTools|undefined;
   readonly gatewayHistory?:readonly import('../providers/types.js').ChatMessage[];
@@ -14,7 +16,7 @@ export interface TenantContext {
   readonly requestId: string;
   readonly now: Date;
 }
-export type AppVariables = { requestId:string; verifiedClientIp:string; principal:RequestPrincipal; tenant:TenantContext };
+export type AppVariables = { requestId:string; verifiedClientIp:string; reauthenticate:()=>RequestPrincipal|null; principal:RequestPrincipal; tenant:TenantContext };
 export type AuthResolver = (authorization:string|undefined) => Promise<RequestPrincipal|null>|RequestPrincipal|null;
 
 export function requireAuth(resolvePrincipal:AuthResolver): MiddlewareHandler<{Variables:AppVariables}> {

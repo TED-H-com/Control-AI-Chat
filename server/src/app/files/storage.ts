@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync, renameSync, rmSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 
 export interface FileBlobStore {
   put(key:string,bytes:Uint8Array):Promise<void>;
+  /** Stage bytes outside the transaction and publish them synchronously under the write lock. */
+  stage?<T>(key:string,bytes:Uint8Array,commit:(publish:()=>void)=>T):Promise<T>;
   read(key:string):Promise<Uint8Array|null>;
   remove(key:string):Promise<void>;
   /** Synchronous companion to `read` used to distinguish a prepared unlink from a completed one. */
@@ -29,7 +31,7 @@ export interface FileBlobStore {
  * address another tenant's bytes — the same read the tenant predicate exists to prevent, taken
  * through the filesystem instead of through SQL.
  */
-export function createDiskBlobStore(root:string):FileBlobStore {
+export function createDiskBlobStore(root:string):Required<FileBlobStore> {
   const base=resolve(root);
   const locate=(key:string):string => {
     const path=resolve(base,key);
@@ -41,6 +43,17 @@ export function createDiskBlobStore(root:string):FileBlobStore {
     // either sees the whole file or no file; a plain write leaves a truncated blob visible to any
     // concurrent download of the same content-addressed key.
     async put(key,bytes){const path=locate(key),temp=`${path}.${randomUUID()}.tmp`;await mkdir(dirname(path),{recursive:true});await writeFile(temp,bytes);await rename(temp,path);},
+    async stage(key,bytes,commit){
+      const path=locate(key),temp=`${path}.${randomUUID()}.tmp`;
+      await mkdir(dirname(path),{recursive:true});
+      let published=false;
+      try{
+        await writeFile(temp,bytes,{flag:'wx'});
+        return commit(()=>{renameSync(temp,path);published=true});
+      }finally{
+        if(!published)await rm(temp,{force:true});
+      }
+    },
     async read(key){try{return new Uint8Array(await readFile(locate(key)))}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error}},
     async remove(key){await rm(locate(key),{force:true})},
     existsSync(key){try{lstatSync(locate(key));return true}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error}},

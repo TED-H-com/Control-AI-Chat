@@ -157,7 +157,7 @@ function fixture(responseText:string,options:FixtureOptions={}):Fixture {
   const service=new GovernedChatApplication({database,gate:serviceGate,providers:{get:()=>provider},audit,approvalPayloadKey:Buffer.alloc(32,6),now:()=>NOW});
   const gateCodePoints={inbound:0},chat=observedGate(service,options.corruption??'none',gateCodePoints),context={principal:{tenantId,userId,membershipId:userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['chat:use'])},db:forTenant({tenantId}),requestId:randomUUID(),now:new Date(NOW)} as TenantContext;
   const confirmations:ConfirmRunDependencies={database,chat,audit,warningSecret:WARNING_SECRET,policyFingerprint:tenant=>chat.policyFingerprint(tenant),now:()=>NOW};
-  const app=new Hono<{Variables:AppVariables}>();app.use('*',async(c,next)=>{c.set('requestId',context.requestId);c.set('principal',context.principal);c.set('tenant',context);await next();});app.route('/',createChatRoutes(chat as ChatPipelineServices,confirmations));
+  const app=new Hono<{Variables:AppVariables}>();app.use('*',async(c,next)=>{c.set('requestId',context.requestId);c.set('principal',context.principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',context);await next();});app.route('/',createChatRoutes(chat as ChatPipelineServices,confirmations));
   const pii=defaultPolicy.detectors.find(item=>item.key==='default-pii')!;
   const postflightRules:ResolvedRule[]=[
     {id:'expected-default-pii',revision:1,name:pii.key,detectorKind:'pii',action:'redact',passMask:'postflight',priority:1000,scopeType:'org',scopeId:tenantId,config:pii.config,failureMode:'closed',sourceOrder:1},

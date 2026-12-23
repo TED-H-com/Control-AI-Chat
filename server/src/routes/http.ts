@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
-import { apiError } from '../lib/http/index.js';
-import type { RouteDefinition, RouteEnv, RouteRequest, RouteResult, RouteServices } from './types.js';
+import type { Permission, RequestPrincipal } from '../shared/types.js';
+import { IdentityError } from '../lib/identity/types.js';
+import { apiError, type TenantContext } from '../lib/http/index.js';
+import type { RouteContext, RouteDefinition, RouteEnv, RouteRequest, RouteResult, RouteServices } from './types.js';
 
 function requestId(c: {get(name:'requestId'):string}): string { return c.get('requestId') || crypto.randomUUID(); }
 
-async function readRequest(c: import('./types.js').RouteContext, def:RouteDefinition): Promise<RouteRequest> {
+async function readRequest(c: RouteContext, def:RouteDefinition): Promise<RouteRequest> {
   let body:unknown = undefined;
   let rawBody:Uint8Array|null = null;
   if (def.body === 'json') {
@@ -20,7 +22,7 @@ async function readRequest(c: import('./types.js').RouteContext, def:RouteDefini
     params:c.req.param(), query:c.req.query(), headers, body, rawBody};
 }
 
-function response(c:import('./types.js').RouteContext, result:RouteResult, fallback:number):Response {
+function response(c:RouteContext, result:RouteResult, fallback:number):Response {
   const headers = new Headers();for(const [name,value] of Object.entries(result.headers??{})){if(name.toLowerCase()==='set-cookie')for(const item of value.split(/, (?=__Host-)/))headers.append(name,item);else headers.set(name,value)}
   headers.set('X-API-Version','1'); headers.set('X-Request-Id',requestId(c));
   const status=result.status ?? fallback;
@@ -28,6 +30,28 @@ function response(c:import('./types.js').RouteContext, result:RouteResult, fallb
   if (result.body instanceof Uint8Array || typeof result.body === 'string') return new Response(result.body,{status,headers});
   headers.set('Content-Type','application/json; charset=utf-8');
   return new Response(JSON.stringify(result.body),{status,headers});
+}
+
+export function refreshTenant(c:RouteContext,permission?:Permission):TenantContext|Response {
+  const tenant=c.get('tenant'),resolve=c.get('reauthenticate');
+  const sameActor=(p:RequestPrincipal|null|undefined):p is RequestPrincipal=>!!p&&
+    p.tenantId===tenant.principal.tenantId&&p.userId===tenant.principal.userId&&p.sessionId===tenant.principal.sessionId;
+  const principal=resolve?.();
+  if(!sameActor(principal))return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+  if(permission&&!principal.permissions.has(permission))return apiError(c,403,'FORBIDDEN','Insufficient permission');
+
+  // Handlers may check roles in addition to the route permission. If any of those roles
+  // disappear during preparation, the earlier authorization cannot be used to commit.
+  const reauthorize=()=>{
+    const current=resolve();
+    if(!sameActor(current))throw new IdentityError('UNAUTHENTICATED','Authentication required');
+    if((permission&&!current.permissions.has(permission))||principal.roles.some(role=>!current.roles.includes(role)))
+      throw new IdentityError('FORBIDDEN','Insufficient permission');
+  };
+  const fresh={...tenant,principal,reauthorize};
+  c.set('principal',principal);
+  c.set('tenant',fresh);
+  return fresh;
 }
 
 export function mountDefinitions(app:Hono<RouteEnv>, services:RouteServices, definitions:readonly RouteDefinition[]):void {
@@ -40,8 +64,15 @@ export function mountDefinitions(app:Hono<RouteEnv>, services:RouteServices, def
       }
       if (def.ifMatch && !c.req.header('If-Match')) return apiError(c,428,'PRECONDITION_REQUIRED','If-Match is required');
       if (def.idempotency && !c.req.header('Idempotency-Key')) return apiError(c,400,'INVALID_REQUEST','Idempotency-Key is required');
-      try { return response(c,await services.execute(def.operation,await readRequest(c,def)),def.success ?? 200); }
-      catch (error) {
+      try {
+        let request=await readRequest(c,def);
+        if(def.access==='tenant'&&def.body&&def.body!=='none'){
+          const tenant=refreshTenant(c,def.permission);
+          if(tenant instanceof Response)return tenant;
+          request={...request,tenant};
+        }
+        return response(c,await services.execute(def.operation,request),def.success??200);
+      } catch (error) {
         if (error instanceof SyntaxError) return apiError(c,400,'INVALID_REQUEST','Request body is not valid JSON');
         throw error;
       }

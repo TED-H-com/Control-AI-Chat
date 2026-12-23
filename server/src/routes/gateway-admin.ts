@@ -101,11 +101,16 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     compile(db,policy);
     return policy;
   }
+  function checkOwner(actor:RequestPrincipal,at:number){
+    const {tenantId,userId,sessionId}=actor;
+    if(!sessionActive(tenantId,userId,sessionId,at))return 'unauthenticated';
+    const owner=principal(userId,tenantId,sessionId);
+    return owner&&canManage(owner)?null:'forbidden';
+  }
   const save=(actor:RequestPrincipal,requestId:string,revision:number,policy:Policy)=>audit.transact(tx=>{
     const {tenantId,userId}=actor,at=Date.now();
-    if(!sessionActive(tenantId,userId,actor.sessionId,at))return 'unauthenticated';
-    const owner=principal(userId,tenantId,actor.sessionId);
-    if(!owner||!canManage(owner))return 'forbidden';
+    const refusal=checkOwner(actor,at);
+    if(refusal)return refusal;
     if((settings.get(tenantId)?.revision??0)!==revision)return 'conflict';
     db.prepare(`INSERT INTO gateway_settings(tenant_id,revision,policy,author,updated_at) VALUES (?,1,?,?,?)
       ON CONFLICT(tenant_id) DO UPDATE SET revision=revision+1,policy=excluded.policy,author=excluded.author,updated_at=excluded.updated_at`)
@@ -153,12 +158,15 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
   });
   app.delete(`${path}/keys/:id`,c=>{
     const actor=c.get('principal');
-    audit.transact(tx=>{
+    return audit.transact(tx=>{
+      const at=Date.now(),refusal=checkOwner(actor,at);
+      if(refusal==='unauthenticated')return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+      if(refusal==='forbidden')return c.json({error:{message:'Owner delegation required'}},403);
       const key=db.prepare<[string,string],GatewayKey>('DELETE FROM gateway_keys WHERE tenant_id=? AND id=? RETURNING id,user_id userId')
         .get(actor.tenantId,c.req.param('id'));
-      if(key)auditKeyRevocation(tx,actor,c.get('requestId')??randomUUID(),key,'admin',Date.now());
+      if(key)auditKeyRevocation(tx,actor,c.get('requestId')??randomUUID(),key,'admin',at);
+      return c.body(null,204);
     });
-    return c.body(null,204);
   });
   return {current,canManage};
 }

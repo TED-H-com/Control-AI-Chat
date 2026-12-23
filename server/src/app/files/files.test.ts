@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { mock } from 'node:test';
@@ -369,4 +369,15 @@ test('delete clears extracted text and revival restores text and content',async(
     const context=assembleProjectContext({modelContextWindow:1000,configuredMaxOutput:100,system:[],projectFiles:[{id:row.id,text:row.extracted_text,relevance:1,createdAt:row.created_at}],userMessage:'Review'});
     assert.ok(context.parts.some(part=>part.source==='project_file'&&part.text===new TextDecoder().decode(TEXT)));
   }finally{f.close()}
+});
+
+test('losing upload access before commit discards staged bytes and leaves no row or audit event',async t=>{
+  const f=fixture();
+  t.after(f.close);
+  const request=f.request(0,{body:{file:new File([TEXT],'evidence.txt',{type:'text/plain'}),projectId:f.projects[0]}});
+  const reauthorize=()=>{if(f.database.inTransaction)throw new Error('access revoked')};
+  await assert.rejects(f.adapter.execute('files.upload',{...request,tenant:{...request.tenant!,reauthorize}}),/access revoked/u);
+  assert.equal(f.database.prepare('SELECT COUNT(*) FROM project_files').pluck().get(),0);
+  assert.equal(f.database.prepare('SELECT COUNT(*) FROM audit_events').pluck().get(),0);
+  assert.deepEqual(readdirSync(join(f.root,f.tenants[0],f.projects[0])),[]);
 });

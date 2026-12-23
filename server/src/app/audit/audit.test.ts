@@ -16,13 +16,14 @@ import { evaluateAlerts, forEachMaintenanceTenant, runAuditExportMaintenance, ru
 
 const tenantId='00000000-0000-4000-8000-000000000001' as TenantId;
 // The reader hashes an address with this to filter on it, so it has to be the key the store wrote with.
+const reviewerSession=randomUUID();
 const ipKey=Buffer.alloc(32,7);
 function fixture():Database.Database {const db=new Database(':memory:');db.pragma('foreign_keys=ON');runMigrations(db);const now=1_700_000_000_000;db.prepare("INSERT INTO tenants(id,slug,name,status,created_at,updated_at) VALUES(?,?,'Test','active',?,?)").run(tenantId,'test',now,now);db.prepare('INSERT INTO tenant_settings(tenant_id,updated_at) VALUES(?,?)').run(tenantId,now);return db;}
 // The real binding guard, not a stand-in: it refuses a statement that does not bind the tenant id
 // first, which is the only thing standing between a new filter and another tenant's audit log.
 function scoped(_db:Database.Database):TenantDb{return forTenant({tenantId});}
 function adapter(db:Database.Database,approvalReleaseAvailable=true,approvalReleaseQueue:{wake():void}={wake(){}},exportDirectory='/tmp/gateway-audit-test',extra:Pick<AuditAdapterDependencies,'logger'>={}):AuditRouteAdapter{return createAuditRouteAdapter({database:db,cursorKey:Buffer.alloc(32),ipHmacKey:ipKey,idempotencyHmacKey:Buffer.alloc(32,11),exportDirectory,audit:store(db),approvalReleaseAvailable,now:()=>AT,...(approvalReleaseAvailable?{approvalReleaseQueue}:{}),...extra});}
-function request(db:Database.Database,body:unknown,query:Readonly<Record<string,string>>={}):RouteRequest{return {tenant:{principal:{tenantId,userId:ID.actor,membershipId:'m',sessionId:'s',roles:['admin'],permissions:new Set()},db:scoped(db),requestId:'req',now:new Date()},requestId:'req',params:{id:'missing'},query,headers:new Headers({'If-Match':'"1"','Idempotency-Key':randomUUID()}),body,rawBody:null};}
+function request(db:Database.Database,body:unknown,query:Readonly<Record<string,string>>={}):RouteRequest{return {tenant:{principal:{tenantId,userId:ID.actor,membershipId:'m',sessionId:reviewerSession,roles:['admin'],permissions:new Set()},db:scoped(db),requestId:'req',now:new Date()},requestId:'req',params:{id:'missing'},query,headers:new Headers({'If-Match':'"1"','Idempotency-Key':randomUUID()}),body,rawBody:null};}
 
 function reviewerRequest(db:Database.Database,body:unknown,roles:readonly ('owner'|'admin'|'compliance'|'member')[],sessionId:string):RouteRequest{
   const base=request(db,body);
@@ -65,6 +66,14 @@ function seed(db:Database.Database):void{
   const at=AT;
   const user=db.prepare("INSERT INTO users(tenant_id,id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,?,?,'hash','active',?,?)");
   user.run(tenantId,ID.actor,'ada@example.test','Ada Lovelace',at,at);
+  seedSession(db,{id:reviewerSession,authMethod:'password'});
+  const roleId=randomUUID();
+  db.prepare("INSERT INTO roles(id,tenant_id,key,name,is_system,created_at) VALUES(?,?,'owner','Owner',1,?)").run(roleId,tenantId,at);
+  for(const key of ['approval.decide','audit.export']){
+    db.prepare('INSERT OR IGNORE INTO permissions(key,description) VALUES(?,?)').run(key,key);
+    db.prepare('INSERT INTO role_permissions(role_id,permission_key) VALUES(?,?)').run(roleId,key);
+  }
+  db.prepare('INSERT INTO user_roles(tenant_id,user_id,role_id,created_at) VALUES(?,?,?,?)').run(tenantId,ID.actor,roleId,at);
   user.run(tenantId,ID.subject,'grace@example.test','Grace Hopper',at,at);
   db.prepare("INSERT INTO groups(tenant_id,id,name,created_at,updated_at) VALUES(?,?,'Research',?,?)").run(tenantId,ID.group,at,at);
   db.prepare("INSERT INTO projects(tenant_id,id,owner_user_id,name,created_at,updated_at) VALUES(?,?,?,'Apollo',?,?)").run(tenantId,ID.project,ID.actor,at,at);
@@ -103,7 +112,7 @@ test('audit search records the applied filters, returned count, timing, and call
   const [row]=stored(db,'admin.audit_searched');
   assert.ok(row,'admin.audit_searched was not stored');
   assert.deepEqual(JSON.parse(row.metadata_json),{filterNames:['category'],resultCount:result.length,elapsedMs:0});
-  assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:'s',request:'req'});
+  assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:reviewerSession,request:'req'});
   db.close();
 });
 async function completedExport(routes:AuditRouteAdapter,db:Database.Database,body:unknown):Promise<{id:string;view:Record<string,unknown>}>{
@@ -123,7 +132,7 @@ test('audit exports select canonical fields, preserve filter parity, and hide in
   const csv=await completedExport(routes,db,{format:'csv',fields:['action','id'],filters:{category:'gate'}});
   assert.equal(csv.view.rowCount,(await items(routes,db,{category:'gate'})).length);
   assert.deepEqual(csv.view.fields,['id','action']);
-  for(const action of ['admin.audit_export_requested','admin.audit_export_completed']){const [row]=stored(db,action);assert.ok(row,`${action} was not stored`);assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:'s',request:'req'});}
+  for(const action of ['admin.audit_export_requested','admin.audit_export_completed']){const [row]=stored(db,action);assert.ok(row,`${action} was not stored`);assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:reviewerSession,request:'req'});}
   assert.deepEqual(JSON.parse(stored(db,'admin.audit_export_requested')[0]!.metadata_json),{exportId:csv.id,format:'csv',filterNames:['category'],includeContent:false});
   const completedMetadata=JSON.parse(stored(db,'admin.audit_export_completed')[0]!.metadata_json) as Record<string,unknown>;
   assert.deepEqual({exportId:completedMetadata.exportId,rowCount:completedMetadata.rowCount,sha256:completedMetadata.sha256},{exportId:csv.id,rowCount:1,sha256:csv.view.sha256});
@@ -274,7 +283,7 @@ test('audit detail records transcript viewing only when the response contains me
   const [row]=stored(db,'admin.transcript_viewed');
   assert.ok(row,'admin.transcript_viewed was not stored');
   assert.deepEqual(JSON.parse(row.metadata_json),{eventId:contentId});
-  assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:'s',request:'req'});
+  assert.deepEqual({actor:row.actor_id,session:row.actor_session_id,request:row.request_id},{actor:ID.actor,session:reviewerSession,request:'req'});
   db.close();
 });
 
@@ -288,7 +297,7 @@ test('failed chain verification records its broken sequence and caller identity'
   assert.ok(completed,'admin.chain_verification_completed was not stored');
   assert.equal(completed.outcome,'failure');
   assert.deepEqual(JSON.parse(completed.metadata_json),{mode:'full',checkedRows:0,elapsedMs:0,breakAtSequence:1});
-  assert.deepEqual({actor:completed.actor_id,session:completed.actor_session_id,request:completed.request_id},{actor:ID.actor,session:'s',request:'req'});
+  assert.deepEqual({actor:completed.actor_id,session:completed.actor_session_id,request:completed.request_id},{actor:ID.actor,session:reviewerSession,request:'req'});
   db.close();
 });
 
@@ -720,6 +729,7 @@ test('approval release distinguishes reviewer role and a fresh MFA authenticatio
   ];
   for(const [index,item] of cases.entries()){
     const {db}=queued(),sessionId=`30303030-3030-4030-8030-30303030303${index}`;
+    db.prepare("UPDATE roles SET key=? WHERE tenant_id=?").run(item.role,tenantId);
     seedSession(db,{id:sessionId,authMethod:item.method,mfaVerifiedAt:item.mfaVerifiedAt,totp:item.totp});
     const result=await adapter(db).execute('gate.approvalDecision',{...reviewerRequest(db,{decision:'approve',reason:'Reviewed under current policy'},[item.role],sessionId),params:{id:QUEUE.approval}});
     assert.equal(result.status,403);assert.equal((result.body as {error:{code:string}}).error.code,item.code);
@@ -799,4 +809,38 @@ test('a stale gate decision makes denial conflict and rolls back approval and vi
   assert.equal(db.prepare('SELECT status FROM gate_decisions WHERE tenant_id=? AND id=?').pluck().get(tenantId,QUEUE.gateDecision),'final');
   assert.equal((db.prepare("SELECT count(*) count FROM audit_events WHERE tenant_id=? AND action='gate.approval_rejected'").get(tenantId) as {count:number}).count,0);
   db.close();
+});
+
+for (const decision of ['approve','deny']) {
+  test(`${decision} requires current reviewer authority before any approval changes`,async t=>{
+    const {db,routes}=queued(),sessionId=randomUUID();
+    t.after(()=>db.close());
+    seedSession(db,{id:sessionId,authMethod:'mfa',mfaVerifiedAt:AT-1_000,totp:true});
+    const decide=()=>routes.execute('gate.approvalDecision',{
+      ...reviewerRequest(db,{decision,reason:'Reviewed this request'},['owner'],sessionId),params:{id:QUEUE.approval}
+    });
+    const events=()=>db.prepare('SELECT COUNT(*) FROM audit_events').pluck().get();
+    const before=events();
+    if(decision==='approve'){
+      db.prepare("UPDATE roles SET key='admin' WHERE tenant_id=?").run(tenantId);
+    }else{
+      db.exec("DELETE FROM role_permissions WHERE permission_key='approval.decide'");
+    }
+    assert.equal((await decide()).status,403);
+    db.prepare("UPDATE sessions SET revoked_at=?,revoke_reason='logout' WHERE id=?").run(AT,sessionId);
+    assert.equal((await decide()).status,401);
+    assert.equal(db.prepare('SELECT status FROM policy_approval_requests WHERE id=?').pluck().get(QUEUE.approval),'pending');
+    assert.equal(events(),before);
+    assert.equal(db.prepare('SELECT COUNT(*) FROM idempotency_records').pluck().get(),0);
+  });
+}
+
+test('revocation while preparing the export directory prevents an export request',async t=>{
+  const db=fixture();seed(db);
+  t.after(()=>db.close());
+  const pending=adapter(db).execute('audit.createExport',request(db,{format:'json'}));
+  db.prepare("UPDATE sessions SET revoked_at=?,revoke_reason='logout' WHERE id=?").run(AT,reviewerSession);
+  assert.equal((await pending).status,401);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM audit_exports').pluck().get(),0);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM audit_events').pluck().get(),0);
 });

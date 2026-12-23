@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import type { RequestPrincipal,TenantId,StreamEvent } from '../shared/api.js';
 import type { ChatMessage } from '../lib/providers/types.js';
+import { IdentityError } from '../lib/identity/types.js';
 import { apiError,type TenantContext } from '../lib/http/index.js';
 import type { AuditService } from '../lib/audit/index.js';
 import {auditKeyRevocation,gatewayAuditContext,type GatewayKey} from '../lib/gateway-keys.js';
@@ -62,17 +63,21 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
   });
   app.delete(`${path}/:id`,c=>{
     const p=c.get('principal');
-    audit.transact(tx=>{
+    return audit.transact(tx=>{
+      const at=Date.now();
+      if(!sessionActive(p.tenantId,p.userId,p.sessionId,at))return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+      if(!principal(p.userId,p.tenantId,p.sessionId)?.permissions.has('chat:use'))return c.json(error('Sign in required'),403);
       const key=db.prepare<[string,string,string],GatewayKey>('DELETE FROM gateway_keys WHERE tenant_id=? AND user_id=? AND id=? RETURNING id,user_id userId')
         .get(p.tenantId,p.userId,c.req.param('id'));
-      if(key)auditKeyRevocation(tx,p,c.get('requestId')??randomUUID(),key,'self',Date.now());
+      if(key)auditKeyRevocation(tx,p,c.get('requestId')??randomUUID(),key,'self',at);
+      return c.body(null,204);
     });
-    return c.body(null,204);
   });
 
-  const runs=new Hono<RouteEnv & {Bindings:{tenant:TenantContext}}>();
+  const runs=new Hono<RouteEnv & {Bindings:{tenant:TenantContext;reauthenticate:()=>RequestPrincipal|null}}>();
   runs.use('*',async(c,next)=>{
     const tenant=c.env.tenant;
+    c.set('reauthenticate',c.env.reauthenticate);
     c.set('tenant',tenant);
     c.set('principal',tenant.principal);
     c.set('requestId',tenant.requestId);
@@ -85,7 +90,11 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     mountDefinitions(uploads,files,routeDefinitions.filter(d=>d.operation==='files.upload'));
     runs.route('/',uploads);
   }
-  runs.onError((_e,c)=>c.json(error('Chat unavailable'),502));
+  runs.onError((e,c)=>{
+    if(e instanceof IdentityError&&e.code==='UNAUTHENTICATED')return c.json(error('Invalid key'),401);
+    if(e instanceof IdentityError&&e.code==='FORBIDDEN')return c.json(error('Access denied'),403);
+    return c.json(error('Chat unavailable'),502);
+  });
   const base='/api/gateway/v1';
   const auth=db.prepare<[string],KeyRow>('SELECT id,tenant_id,user_id,grant_id FROM gateway_keys WHERE digest=?');
   function authenticate(header:string|undefined){
@@ -95,13 +104,14 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     const grant=current(key.tenant_id).get(key.grant_id);
     const p=grant&&principal(key.user_id,key.tenant_id,key.id);
     if(!grant||!p?.permissions.has('chat:use')||!owns(grant,p))return null;
-    const gatewayAuthorized=()=>{
-      if(current(key.tenant_id).get(key.grant_id)!==grant)return false;
+    const reauthenticate=()=>{
+      if(current(key.tenant_id).get(key.grant_id)!==grant)return null;
       if(!db.prepare('SELECT 1 FROM gateway_keys WHERE tenant_id=? AND id=? AND user_id=? AND grant_id=?')
-        .get(key.tenant_id,key.id,key.user_id,key.grant_id))return false;
-      return principal(key.user_id,key.tenant_id,key.id)?.permissions.has('chat:use')===true;
+        .get(key.tenant_id,key.id,key.user_id,key.grant_id))return null;
+      const actor=principal(key.user_id,key.tenant_id,key.id);
+      return actor?.permissions.has('chat:use')?actor:null;
     };
-    return {grant,p,gatewayAuthorized};
+    return {grant,p,reauthenticate};
   }
   const api=new Hono<{Variables:{access:NonNullable<ReturnType<typeof authenticate>>}}>();
   api.use('*',async(c,next)=>{
@@ -121,18 +131,22 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
   });
   api.get('/models',c=>c.json({object:'list',data:c.get('access').grant.models.map(id=>({id,object:'model'}))}));
   api.post('/files',async c=>{
-    const {grant,p}=c.get('access');
+    const {grant,reauthenticate}=c.get('access');
     if(!files||!grant.modules?.includes('files'))return c.json(error('File uploads unavailable'),403);
     const requestId=randomUUID();
-    const tenant:TenantContext={principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const type=c.req.header('Content-Type')??'';
     if(!/^multipart\/form-data;/i.test(type))return c.json(error('Expected multipart form data'),400);
+    const body=await c.req.arrayBuffer(),p=reauthenticate();
+    if(!p)return c.json(error('Invalid key'),401);
+    const tenant:TenantContext={principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     return runs.request('/files',{method:'POST',signal:c.req.raw.signal,
-      headers:{'Content-Type':type,'Idempotency-Key':requestId},body:await c.req.arrayBuffer()},{tenant});
+      headers:{'Content-Type':type,'Idempotency-Key':requestId},body},{tenant,reauthenticate});
   });
   api.post('/chat/completions',async c=>{
-    const {grant,p}=c.get('access');
+    const {grant,reauthenticate}=c.get('access');
     const body=await c.req.json().catch(()=>null);
+    const p=reauthenticate();
+    if(!p)return c.json(error('Invalid key'),401);
     if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128
       ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream','fileIds','tools','tool_choice'].includes(k))){
       return c.json(error('Expected a model and up to 128 text messages ending with a user message'),400);
@@ -165,15 +179,21 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     }
     const requestId=randomUUID();
     const pool=grant.assignment?.(body.model,p.sessionId);
-    const tenant:TenantContext={gatewayAuthorized:c.get('access').gatewayAuthorized,gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const chatPrincipal=()=>{
+      const actor=reauthenticate();
+      return body.fileIds!==undefined&&!actor?.permissions.has('file:read')?null:actor;
+    };
+    const tenant:TenantContext={gatewayAuthorized:()=>!!chatPrincipal(),gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
     const signal=AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]);
     const response=await runs.request('/chat/runs',{method:'POST',signal,
       headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
       body:JSON.stringify({modelId:body.model,mode:'single',fileIds:body.fileIds,content:body.messages.at(-1).content,clientRequestId:requestId})
-    },{tenant});
+    },{tenant,reauthenticate:chatPrincipal});
     if(!response.ok||!response.body){
       await response.body?.cancel();
+      if(response.status===401)return c.json(error('Invalid key'),401);
+      if(response.status===403)return c.json(error('Access denied'),403);
       const retry=response.headers.get('Retry-After');
       if(response.status===429&&retry)c.header('Retry-After',retry);
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
