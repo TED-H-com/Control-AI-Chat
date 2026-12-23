@@ -357,6 +357,16 @@ scripts/verify-install.sh https://<app-domain> <owner-email>
 
 Database migrations run at application boot. Applied migrations are checksum-verified, so edited or corrupted migration history stops startup instead of silently changing the schema.
 
+### Upgrading from 1.0.1
+
+Rebuild the image and restart the app with the commands above. Version 1.0.2 requires no
+database migration. Program keys are now revoked permanently when an account is suspended or
+deprovisioned and when its MFA is enrolled, replaced or removed. Keys that still belong to an
+account suspended under 1.0.1 already stop working while it is suspended, and they are removed
+when the account is reactivated, so create new keys for its programs afterwards. If the server
+runs as root while another account owns the checkout, or under a restrictive umask, read
+[Accounts and file modes](#accounts-and-file-modes) before upgrading.
+
 ### Upgrading from 1.0.0
 
 Rebuild the image and restart the app with the commands above. Version 1.0.1 requires no

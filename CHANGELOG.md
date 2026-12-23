@@ -5,6 +5,8 @@ use ISO 8601.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-23
+
 ### Added
 
 - A first-install section in `README.zh-TW.md` for Traditional Chinese readers. It links to the

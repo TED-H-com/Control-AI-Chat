@@ -31,8 +31,8 @@ RUN npm ci --omit=dev
 
 FROM node:24.21.0-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea419520094bc35842ff83dd8cbe6f9b6 AS runtime
 
-ARG APP_VERSION=1.0.1
-ARG VCS_REF=v1.0.1
+ARG APP_VERSION=1.0.2
+ARG VCS_REF=v1.0.2
 LABEL org.opencontainers.image.title="Control AI Chat" \
       org.opencontainers.image.version=$APP_VERSION \
       org.opencontainers.image.revision=$VCS_REF \
