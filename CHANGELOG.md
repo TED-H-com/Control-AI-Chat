@@ -16,13 +16,15 @@ use ISO 8601.
 
 - Suspending or deprovisioning an account and changing MFA permanently revoke
   all its program keys. Reactivation also clears keys left by earlier suspensions.
+- A browser session revoked while the server read a request could still create a program key
+  or save gateway settings. The server now checks the session inside each write transaction.
 - The audit log now records program key creation and revocation, gateway settings
   saved through the management API, and community application submissions and rejections.
+- The audit log stored the applicant's IP address digest and user agent when someone submitted
+  a community application. The submission event now omits both fields.
 - Caddy could keep restarting with `open /etc/caddy/Caddyfile: permission denied` when the checkout
-  was made under `umask 077` or `027` and Docker used `userns-remap`, or ran rootless under an
-  account that does not own the checkout.
-  `install.sh` and `scripts/compose.sh` now set the selected Caddyfile, which holds no secrets, to
-  mode 644.
+  was made under `umask 077` or `027` and Docker used `userns-remap`. `install.sh` and
+  `scripts/compose.sh` now set the selected Caddyfile, which holds no secrets, to mode 644.
 - As root, `install.sh`, `scripts/compose.sh` and `scripts/verify-install.sh` stopped with
   `could not inspect the deployment checkout state` when another account owned the checkout, for
   example after `su -`. They now trust only the deployment directory for their Git commands. A
@@ -179,7 +181,8 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - A streamed gateway response sends its headers when the first output arrives, so a slow first
   token is subject to the same proxy idle timeout as a non-streamed call.
 - In 1.0.0 and 1.0.1, program keys could survive account reactivation or a second
-  factor change. See the fix under Unreleased.
+  factor change. See the fix in [1.0.2].
 
+[1.0.2]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.2
 [1.0.1]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.1
 [1.0.0]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.0
