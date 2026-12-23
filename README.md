@@ -82,8 +82,8 @@ Set `COMMUNITY_TENANT_SLUG` in the server environment to one existing active
 workspace slug and restart the service. Leave it empty to keep registration closed.
 Configure SMTP and a provider for the default group. From the built `server/`
 directory, run `node dist/scripts/community-check.js`. Exit 2 means a prerequisite
-is missing, including a stored provider credential that the configured keys cannot
-decrypt. The check reads configuration without contacting mail or model services.
+is missing, including a stored provider credential whose key version is not
+configured. The check reads configuration without contacting mail or model services.
 
 1. Share `/login?register=community`. Applicants provide a name and email.
 2. Review each address in `/admin/users`. Reject it or approve and email an
@@ -169,8 +169,9 @@ and their provider and tenant bindings on the server.
    grant list. Removing a grant or assigning it to another user revokes its keys.
    Removing delegation from a tenant with a stored policy suspends program access.
 3. **Monthly statement** compares local month-to-date cost with the upstream report.
-   Reservations for calls still in flight are listed separately as `pendingMicros`
-   and left out of the local total.
+   The statement API reports reservations for calls still in flight separately as
+   `pendingMicros` and leaves them out of the local total; the management screen
+   does not show them.
    For OpenAI set `AI_GATEWAY_BILLING_TOKEN_PRIMARY` to a separate billing credential
    and `AI_GATEWAY_BILLING_KEY_ID_PRIMARY` to the vendor key ID. The
    [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs)
@@ -187,7 +188,7 @@ and `GET /api/v1/gateway/admin/billing/{slot}` for reconciliation.
 
 Set `WARNING_CONFIRMATION_ADMIN_ONLY=true` to limit browser warning overrides to
 owners and administrators. The default preserves existing member confirmations.
-Escape dismisses the warning and returns keyboard focus to its trigger.
+Escape dismisses the warning and returns keyboard focus to the message composer.
 
 ### Make a request
 
@@ -225,7 +226,8 @@ curl -fsS "$BASE/api/gateway/v1/files" -H "Authorization: Bearer $PROGRAM_KEY" \
   provider failure. Once output has started, check for an `error` frame before
   `[DONE]`. Cancelling the stream aborts generation.
 - **Finish reasons** are `stop`, `length`, `content_filter` and `tool_calls` in
-  both formats. A reply the provider ended without a usable reason is an error,
+  both formats. A function call cut short by `length` or `content_filter` is
+  refused, and a reply the provider ended without a usable reason is an error,
   not a completion.
 - **Files** require the caller's project and file permissions. Include
   `"fileIds":["FILE_ID"]` in a completion after a ready upload. Up to ten
@@ -277,7 +279,7 @@ local benchmark excludes network latency and model generation.
   Dedicated Tunnel mode requires Engine 28.0.0+, Compose 2.24.4+, Python 3, and free loopback TCP
   18080.
 - At least one API-provider credential of your own.
-- [Supported Deployment Standard](docs/SUPPORTED-DEPLOYMENT.md), the normative v0.1.x baseline and
+- [Supported Deployment Standard](docs/SUPPORTED-DEPLOYMENT.md), the normative v1.0.x baseline and
   customer/implementation-partner acceptance checklist.
 - [Message Dispatch and Routing Architecture](docs/DISPATCH.md) for developers.
 - [Deployment guide](docs/DEPLOY.md) for installation, upgrades, backup, and operations.

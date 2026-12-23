@@ -1,6 +1,6 @@
 # Deploying Control AI Chat
 
-[`SUPPORTED-DEPLOYMENT.md`](SUPPORTED-DEPLOYMENT.md) is the normative v0.1.x customer and
+[`SUPPORTED-DEPLOYMENT.md`](SUPPORTED-DEPLOYMENT.md) is the normative v1.0.x customer and
 implementation-partner baseline. This guide is the operating procedure for that standard; a
 successful installer exit is not a substitute for its acceptance gates.
 
@@ -532,7 +532,7 @@ attribution cannot distinguish them.
 ## Unsupported reference: running without Docker
 
 This appendix is implementation reference only. A non-Docker installation is **not** a conforming
-v0.1.x customer or partner deployment, is not accepted by `scripts/verify-install.sh`, and requires
+v1.0.x customer or partner deployment, is not accepted by `scripts/verify-install.sh`, and requires
 an explicit architecture and support exception. For development or evaluation, install Node.js 24 and Caddy. Build the web and server packages, provide the production variables from `.env.example`, and
 give the service a single writable data directory for the SQLite database and uploads.
 The app still requires `PROXY_SHARED_SECRET`; expose that same value to Caddy's environment so its

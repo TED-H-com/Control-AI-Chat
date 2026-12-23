@@ -16,7 +16,7 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
 
 ## 它做什麼
 
-每個提示詞在送到供應商之前都會受檢查，每個回覆在送到使用者之前也會受檢查。
+在瀏覽器聊天中，每個提示詞在送到供應商之前都會受檢查，每個回覆在送到使用者之前也會受檢查。
 
 ```
 瀏覽器 → 前置閘道 → 預算保留 → 供應商 → 後置閘道 → 使用者
@@ -48,7 +48,7 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
 
 在伺服器環境將 `COMMUNITY_TENANT_SLUG` 設為一個既有且啟用中的工作區代稱，重啟服務。留空會關閉註冊。
 設定 SMTP 和預設群組的模型供應商。在建置好的 `server/` 目錄執行 `node dist/scripts/community-check.js`。
-結束碼 2 代表缺少必要設定，包含已儲存的供應商憑證無法用目前設定的金鑰解密。這項檢查不會寄信或呼叫付費模型。
+結束碼 2 代表缺少必要設定，包含已儲存的供應商憑證所用的金鑰版本不在目前設定中。這項檢查不會寄信或呼叫付費模型。
 
 1. 分享 `/login?register=community`，申請人填寫姓名和電子郵件。
 2. 在 `/admin/users` 逐筆確認身分，選擇拒絕或核准並寄送邀請。清單可翻頁。未審申請 30 天後失效，遭拒者 24 小時後可重新申請。
@@ -64,7 +64,7 @@ CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
 
 ## 程式金鑰與聊天閘道
 
-營運端可授權工作區擁有者在「設定 → 程式金鑰 → 管理閘道」分配模型與上游金鑰，設定監控、封鎖、政策和每日或每月的次數、Token 與費用上限，並核對本月帳單。使用者可建立與撤銷只顯示一次的金鑰。程式可傳送多輪訊息、接收 SSE 串流，並依授權上傳專案附件或執行工具呼叫。請參閱[伺服器設定與呼叫範例](README.md#program-keys-and-the-chat-gateway)。
+營運端可授權工作區擁有者在「設定 → 程式金鑰 → 管理閘道」分配模型與上游金鑰，設定監控、封鎖、政策，以及累計、每日或每月的次數、Token 與費用上限，並核對本月帳單。使用者可建立與撤銷只顯示一次的金鑰。程式可傳送多輪訊息、接收 SSE 串流，並依授權上傳專案附件或執行工具呼叫。請參閱[伺服器設定與呼叫範例](README.md#program-keys-and-the-chat-gateway)。
 
 ## 帳號與存取復原
 
@@ -94,7 +94,7 @@ CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
 - Docker 與 Compose 外掛程式。Direct Caddy 模式要求主機 TCP 80/443 與 UDP 443 可用；專用 Tunnel 模式要求
   Engine 28.0.0+、Compose 2.24.4+、Python 3，以及可用的 loopback TCP 18080。
 - 至少一組您自己的 API 供應商憑證。
-- [支援部署標準](docs/SUPPORTED-DEPLOYMENT.md)：v0.1.x 的正式基準，以及客戶／導入夥伴的驗收清單。
+- [支援部署標準](docs/SUPPORTED-DEPLOYMENT.md)：v1.0.x 的正式基準，以及客戶／導入夥伴的驗收清單。
 - [部署指南](docs/DEPLOY.md)：安裝、升級、備份與維運。
 - [Azure](docs/cloud/azure.md)、[AWS](docs/cloud/aws.md)、[Google Cloud](docs/cloud/gcp.md)、
   [Oracle Cloud](docs/cloud/oracle.md) 與[前端代理](docs/cloud/front-door.md)的雲端部署範例。

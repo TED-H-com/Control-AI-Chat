@@ -15,8 +15,9 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - Program keys and a chat gateway for programs. A user with an operator-assigned grant creates
   revocable keys in **Settings → Program keys**. A program then calls `/api/gateway/v1/models`,
   `/api/gateway/v1/chat/completions` (JSON or SSE) and `/api/gateway/v1/files` with a Bearer key.
-  Each call passes the same input policy, budget reservation, output policy, settlement and audit
-  as browser chat. The gateway is opt-in: with no grant, no key can be issued.
+  Chat completions run through the browser chat pipeline (input policy, budget reservation,
+  output policy, settlement and audit), subject to the grant's gate mode; model listing and file
+  uploads use their own handlers. The gateway is opt-in: with no grant, no key can be issued.
 - Gateway requests accept multi-turn history, project file attachments and function calling. Tool
   calls are checked before release, and client results are passed on as quoted conversation data.
 - Operator-provisioned upstream keys (`AI_GATEWAY_CONFIG`, `AI_GATEWAY_KEY_<ID>`) with call, token
@@ -27,11 +28,12 @@ a governed workspace: program keys for the chat gateway, and applications with m
   revision checks and key revocation.
 - Monthly statement reconciliation. It compares local month-to-date cost with the provider's own
   report through a separate billing credential (`AI_GATEWAY_BILLING_TOKEN_<ID>`,
-  `AI_GATEWAY_BILLING_KEY_ID_<ID>`, `AI_GATEWAY_BILLING_URL_<ID>`) and lists reservations for calls
-  still in flight separately.
+  `AI_GATEWAY_BILLING_KEY_ID_<ID>`, `AI_GATEWAY_BILLING_URL_<ID>`). The billing API reports
+  reservations for calls still in flight separately as `pendingMicros`.
 - Applications with manual approval. Setting `COMMUNITY_TENANT_SLUG` opens a public application
   form for one workspace at `/login?register=community`. An owner or administrator approves or
-  rejects each request in `/admin/users`, and only the emailed invitation activates the member.
+  rejects pending applications in `/admin/users`, an application left unreviewed expires after
+  30 days, and only the emailed invitation activates the member.
 - A read-only `community-check` command that reports missing registration, reviewer, mail, model
   and credential-key prerequisites without contacting mail or model services.
 - `WARNING_CONFIRMATION_ADMIN_ONLY=true` limits browser warning overrides to owners and
@@ -53,8 +55,10 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - The application review queue orders pending requests without reading rejected history. On a
   local SQLite fixture with 50,000 rejected and 100 pending applications, the first-page median
   fell from 5.42 ms to 0.178 ms.
-- The warning dialog traps keyboard focus. Escape dismisses it and returns focus to its trigger.
-- Changing a second factor or an account's status ends that account's other sessions.
+- The warning dialog traps keyboard focus. Escape dismisses it and returns focus to the message
+  composer.
+- Enabling or disabling a second factor ends the account's other sessions, and suspending or
+  removing an account revokes all of its sessions.
 
 ### Fixed
 
@@ -63,32 +67,54 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - A reply that is interrupted or stopped by the gate is priced from the usage the provider
   reported or from an estimate of the text produced, instead of settling as zero.
 - A gateway request that fails before any output returns an HTTP status with a JSON error in both
-  formats. Finish reasons `length` and `content_filter` are reported as such, and a reply the
-  provider ended without a usable reason is an error rather than a completion.
+  formats. Finish reasons `length` and `content_filter` are reported as such for text replies, a
+  function call cut short by either is refused, and a reply the provider ended without a usable
+  reason is an error rather than a completion.
 - Request cancellation reaches live, confirmed and replayed streams, and a live replay ends when
   its run is gone.
-- Stream leases are isolated per request and renewed during quiet periods and pending
-  confirmations.
+- Each open stream, including a confirmation request, holds its own lease and renews it during
+  quiet periods.
 - Warning redemption is authorized before the run is claimed.
 - A whole-word keyword rule counts only whole-word hits toward its match limit, the keyword
   separator option is honoured, and a card match ends at its last digit.
-- The first conversation action after a run succeeds, blob writes are serialized and skill links
-  are checked.
-- Audit maintenance verifies a broken chain, retries a busy checkpoint, removes expired exports
-  and releases fired timer handles.
+- A keyword rule that masks or redacts rewrites every occurrence. Its match limit no longer
+  applies, and a message part with more than 10,000 hits for one such rule is blocked instead of
+  being sent with occurrences left in place. For other keyword rules the limit is counted per
+  rule and per message part. Hits that cover the same characters count once, and a candidate that
+  fails the whole-word check no longer hides an occurrence that overlaps it.
+- Keyword and institution matching follow Unicode canonical equivalence. Decomposed accents,
+  halfwidth katakana with separate sound marks and conjoining Hangul jamo match their composed
+  forms, a term no longer matches the bare base letter of a decomposed accented character, and a
+  match covers each combined character whole.
+- When a rule ignores case, `İ` and its two-character lowercase spelling both fold to `i`, and a
+  final sigma folds to `σ`. Matches after an `İ` map to the right characters, a match at the end
+  of such text no longer blocks the request, and a Greek term matches wherever it stands in a
+  word.
+- With the `allowSeparators` keyword option, up to three separators between a letter and its
+  combining mark no longer hide a term, and unpaired surrogates no longer shift the text that is
+  rewritten. An unpaired surrogate in a term matches another one and no longer half of a character.
+- A conversation action that meets a stale version is retried once when the field it changes is
+  unchanged, blob writes are serialized and skill links are checked.
+- The audit integrity check can verify a chain already marked broken, and audit maintenance
+  retries a busy checkpoint, removes expired exports and releases fired timer handles.
 - Providers require complete tool turns, keep Gemini call identifiers separate and cancel streams
   that are no longer read.
 - The admin API refuses a provider this server does not support.
 - Chat submissions reject non-object bodies and coerced enum values.
 - Each invitation retry from the review list is sent as its own request.
-- `community-check` exits 2 when a stored provider credential names a key version the configured
-  keys cannot decrypt.
+- `community-check` exits 2 when an enabled stored provider credential names a key version that
+  is not configured.
 - `scripts/verify-install.sh` tells an owner account protected by MFA apart from a rejected or
   successful sign-in.
 
 ### Security
 
 - The outbound address check rejects IPv4-compatible IPv6 addresses.
+- Unicode normalization of request text runs in linear time. ICU orders a run of combining marks in
+  quadratic time (several seconds for 96,000 marks on a workstation), and the 1 MiB request limit
+  admits runs more than five times as long. Sign-in, application, profile, administration, audit
+  and file-extraction paths now normalize such a run in pieces of at most 30 marks, and the policy
+  gate takes at most 30 marks into one combined character.
 - Updated the locked direct runtime dependencies Hono to 4.13.28 and `@hono/node-server` to 2.1.13,
   and the build tool Vite to 6.4.6. The full and production-only npm audits of the server and web
   packages report no advisory.

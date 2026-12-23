@@ -4,7 +4,7 @@
 
 ## What is published
 
-The Control AI Chat source code is published and publicly available under the MIT License. In this release (v0.1.x), the application calls standard cryptographic functions supplied by Node.js, its dependencies, and the runtime's TLS/OpenSSL stack, including AES-256-GCM, SHA-256, bcrypt password hashing, and TLS. The review found calls to those standard primitives; it did not identify a proprietary or unpublished encryption algorithm.
+The Control AI Chat source code is published and publicly available under the MIT License. In this release (v1.0.x), the application calls standard cryptographic functions supplied by Node.js, its dependencies, and the runtime's TLS/OpenSSL stack: AES-256-GCM; SHA-256; HMAC-SHA-256, including HS256-signed access tokens and HKDF-SHA-256 key derivation; HMAC-SHA-1 inside RFC 6238 TOTP codes; bcrypt password hashing; the runtime's cryptographically secure random-number generator; and TLS for outbound HTTPS and SMTP connections. The program keys, application records and provider statement requests added in v1.0.0 use only SHA-256, HMAC-SHA-256, random bytes and TLS. The review found calls to those standard primitives; it did not identify a proprietary or unpublished encryption algorithm.
 
 That description is not an Export Control Classification Number (ECCN), commodity-jurisdiction decision, or determination that an item is or is not subject to a particular control regime.
 
