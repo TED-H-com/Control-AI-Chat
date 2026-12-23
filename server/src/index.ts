@@ -1,5 +1,4 @@
 import { mountGateway } from './routes/gateway.js';
-import { principal } from './integration-services.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono } from 'hono';
@@ -10,7 +9,7 @@ import type { AppVariables } from './lib/http/index.js';
 import { handleRequestError } from './lib/http/errors.js';
 import { forTenant } from './lib/db.js';
 import { createV1Routes } from './routes/index.js';
-import { approvalReleaseWorker, audit, auditExportDirectory, deploymentBlobs, resolvePrincipal, retentionPolicy, services } from './integration-services.js';
+import { approvalReleaseWorker, audit, auditExportDirectory, deploymentBlobs, principal, resolvePrincipal, retentionPolicy, services, sessionActive } from './integration-services.js';
 import { securityHeaders, requestSizeLimit, apiV1Authentication, apiV1CsrfProtection, governanceRateLimit, publicLoginRateLimit, DEFAULT_UPLOAD_LIMIT } from './lib/middleware/index.js';
 import { staticSurfaces } from './lib/static/index.js';
 import { RateLimiter } from './lib/governance/rateLimit.js';
@@ -64,7 +63,7 @@ const gatewayConfig=process.env.AI_GATEWAY_CONFIG;
 function readGatewayConfig(raw:string){
   try{return JSON.parse(raw)}catch{throw new Error('Invalid AI_GATEWAY_CONFIG JSON')}
 }
-mountGateway(app,{db,files:services,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
+mountGateway(app,{db,audit,files:services,chat:services.chat,principal,sessionActive,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
 app.route('/api/v1',createV1Routes(services));
 
 const webRoot = resolve(process.cwd(),'../web/dist');

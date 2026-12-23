@@ -2,7 +2,7 @@ import { normalizeBounded } from '../../lib/unicode.js';
 import {createHmac,randomUUID} from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {RouteRequest,RouteResult} from '../../routes/types.js';
-import {LOCALES} from '../../shared/api.js';
+import {LOCALES,type TenantId} from '../../shared/api.js';
 import {normalizeEmail} from '../../lib/identity/password.js';
 
 const hour=3_600_000,day=24*hour;
@@ -10,13 +10,14 @@ export const APPLICATION_TTL_MS=30*day;
 const headers={'Cache-Control':'no-store',Pragma:'no-cache'};
 
 // Target selection is controlled only by the operator. No client slug or tenant ID is accepted.
-export function registrationTarget(db:Database.Database):string|null{
+export function registrationTarget(db:Database.Database):TenantId|null{
   const slug=process.env.COMMUNITY_TENANT_SLUG?.trim();
   if(!slug)return null;
-  return db.prepare<[string],{id:string}>("SELECT id FROM tenants WHERE slug=? AND status='active'").get(slug)?.id??null;
+  return db.prepare<[string],{id:TenantId}>("SELECT id FROM tenants WHERE slug=? AND status='active'").get(slug)?.id??null;
 }
 
-export function communityRegistration(db:Database.Database,request:RouteRequest,at:number,pepper:string,apply:boolean):RouteResult{
+export function communityRegistration(db:Database.Database,request:RouteRequest,at:number,pepper:string,apply:boolean,
+  record:(tenantId:TenantId,id:string)=>void):RouteResult{
   const target=registrationTarget(db);
   if(!apply)return {headers,body:{enabled:target!==null}};
   const error=(status:number,code:string,message:string):RouteResult=>({status,headers,
@@ -50,11 +51,13 @@ export function communityRegistration(db:Database.Database,request:RouteRequest,
         AND NOT EXISTS(SELECT 1 FROM users u WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id
           AND u.status='invited' AND u.deleted_at IS NULL)
       LIMIT 64)`).run(cutoff);
-    db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest)
+    const id=randomUUID();
+    const inserted=db.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest)
       SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM users WHERE tenant_id=? AND email=?)
       AND NOT EXISTS(SELECT 1 FROM community_registrations WHERE tenant_id=? AND email=? AND reviewed_at>?)
       ON CONFLICT(tenant_id,email) WHERE decision IS NULL DO NOTHING`)
-      .run(randomUUID(),target,email,name,locale,at,network,target,email,target,email,at-day);
+      .run(id,target,email,name,locale,at,network,target,email,target,email,at-day);
+    if(inserted.changes)record(target,id);
     return {status:202,headers,body:{accepted:true}};
   }).immediate();
 }

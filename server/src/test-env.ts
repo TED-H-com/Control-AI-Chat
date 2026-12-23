@@ -10,10 +10,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-if (process.env.DB_PATH===undefined) {
-  const databaseDirectory=mkdtempSync(join(tmpdir(),'gateway-test-'));
-  process.env.DB_PATH=join(databaseDirectory,'app.db');
-  process.once('exit',()=>rmSync(databaseDirectory,{recursive:true,force:true}));
+if (process.env.DB_PATH===undefined||process.env.UPLOAD_DIR===undefined) {
+  const directory=mkdtempSync(join(tmpdir(),'gateway-test-'));
+  process.env.DB_PATH??=join(directory,'app.db');
+  process.env.UPLOAD_DIR??=join(directory,'uploads');
+  process.once('exit',()=>rmSync(directory,{recursive:true,force:true}));
 }
 
 const testDefaults: Readonly<Record<string, string>> = {

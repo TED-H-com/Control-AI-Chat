@@ -13,7 +13,7 @@ import { GenericScreen } from './GenericScreen.js';
 import { Overview } from './Overview.js';
 import { PolicyEditor,PolicyRuleRow } from './PolicyEditor.js';
 import { Violations } from './Violations.js';
-import {ErrorPanel,valueText} from './components.js';
+import {DataTable,ErrorPanel,RecordDetail,valueText} from './components.js';
 import {HoldLoadFailure} from './Retention.js';
 import {ApiClientError} from '../api.js';
 
@@ -27,6 +27,18 @@ const rule=(detector_key:string,id:string)=>({id,policy_id:'policy-1',policy_nam
 test('admin load failures never render the server message in any locale',()=>{
  const failure=new ApiClientError(422,{error:{code:'VALIDATION_FAILED',message:'SERVER-TEXT-SENTINEL',requestId:'request',retryable:false,details:{reason:'date_order_invalid'}}});
  for(const locale of ['en','zh-TW','ja']){const expected=createTranslator(locale)('errors.reason.date_order_invalid');for(const node of [createElement(ErrorPanel,{error:failure}),createElement(HoldLoadFailure,{error:failure,retry:()=>{}})]){const html=wrap(locale,node);assert.ok(html.includes(expected),locale);assert.doesNotMatch(html,/SERVER-TEXT-SENTINEL/u,locale)}}
+});
+
+test('the audit table and detail drawer localize anonymous actors in every locale',()=>{
+ const screen=SCREENS.find(s=>s.key==='audit')!;
+ const record={id:'submission',action:'identity.registration_submitted',actorType:'anonymous',actor:'anonymous'};
+ for(const [locale,label] of Object.entries({en:'Anonymous','zh-TW':'匿名',ja:'匿名'})){
+  const table=wrap(locale,createElement(DataTable,{screen,rows:[record],sort:'occurredAt',direction:'desc',onSort:()=>{}}));
+  const detail=wrap(locale,createElement(RecordDetail,{screen,record}));
+  assert.ok(table.includes(`>${label}</td>`),locale);
+  assert.ok(detail.includes(`>${label}</dd>`),locale);
+  assert.doesNotMatch(table+detail,/>anonymous</u);
+ }
 });
 
 test('the Users roles column reuses the localized invitation role names',()=>{

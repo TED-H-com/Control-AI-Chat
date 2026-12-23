@@ -9,13 +9,16 @@ while IFS= read -r variable; do
 done < <(compgen -e)
 mkdir -p "$test_dir/repo/server/src/scripts" "$test_dir/repo/server/src/lib/migrations" "$test_dir/repo/infra" "$test_dir/repo/scripts" "$test_dir/bin" "$test_dir/docker-root"
 export FAKE_DOCKER_ROOT_DIR=$test_dir/docker-root
-cp "$repo_dir/install.sh" "$test_dir/repo/install.sh"
-cp "$repo_dir/scripts/compose.sh" "$test_dir/repo/scripts/compose.sh"
+# Do not depend on the execute bits of this checkout. Copy the Caddyfiles with the mode a
+# checkout made under umask 077 would have.
+install -m 755 "$repo_dir/install.sh" "$test_dir/repo/install.sh"
+install -m 755 "$repo_dir/scripts/compose.sh" "$test_dir/repo/scripts/compose.sh"
 cp "$repo_dir/VERSION" "$test_dir/repo/VERSION"
 export EXPECTED_APP_VERSION
 EXPECTED_APP_VERSION=$(tr -d '[:space:]' < "$test_dir/repo/VERSION")
 cp "$repo_dir/docker-compose.cloudflare-tunnel.yml" "$test_dir/repo/docker-compose.cloudflare-tunnel.yml"
-cp "$repo_dir/infra/Caddyfile.cloudflare-tunnel" "$test_dir/repo/infra/Caddyfile.cloudflare-tunnel"
+install -m 600 "$repo_dir/infra/Caddyfile" "$test_dir/repo/infra/Caddyfile"
+install -m 600 "$repo_dir/infra/Caddyfile.cloudflare-tunnel" "$test_dir/repo/infra/Caddyfile.cloudflare-tunnel"
 : > "$test_dir/repo/server/src/scripts/bootstrap.ts"
 : > "$test_dir/repo/server/src/lib/migrations/001_test.ts"
 
@@ -117,6 +120,20 @@ chmod +x "$test_dir/bin/docker"
 
 cat > "$test_dir/bin/git" <<'SH'
 #!/usr/bin/env sh
+trusted=
+if [ "$1" = -c ]; then
+  case "$2" in
+    safe.directory=*) trusted=${2#safe.directory=} ;;
+    *) printf 'unexpected git configuration: %s\n' "$2" >&2; exit 1 ;;
+  esac
+  shift 2
+fi
+[ -z "$trusted" ] || [ "${FAKE_UID:-1000}" = 0 ] || { printf '%s\n' 'a non-root run trusted the checkout' >&2; exit 1; }
+[ -z "$trusted" ] || [ "$1 $2" = "-C $trusted" ] || { printf 'safe.directory is not scoped to the checkout: %s\n' "$trusted" >&2; exit 1; }
+if [ "${FAKE_GIT_FOREIGN_OWNER:-0}" = 1 ] && [ -z "$trusted" ]; then
+  printf "fatal: detected dubious ownership in repository at '%s'\n" "$2" >&2
+  exit 128
+fi
 case "$*" in
   '-C '*/repo' status --porcelain --untracked-files=all')
     [ "${FAKE_GIT_DIRTY:-0}" != 1 ] || printf '%s\n' ' M server/src/index.ts'
@@ -126,6 +143,13 @@ case "$*" in
 esac
 SH
 chmod +x "$test_dir/bin/git"
+
+cat > "$test_dir/bin/id" <<'SH'
+#!/usr/bin/env sh
+[ "$*" = -u ] || { printf 'unexpected id invocation: %s\n' "$*" >&2; exit 1; }
+printf '%s\n' "${FAKE_UID:-1000}"
+SH
+chmod +x "$test_dir/bin/id"
 
 cat > "$test_dir/bin/systemctl" <<'SH'
 #!/usr/bin/env sh
@@ -379,6 +403,49 @@ grep -q '^PROVIDER_CREDENTIAL_KEY_VERSION=1$' "$test_dir/repo/.env"
 grep -Fxq 'COMPOSE_PROJECT_NAME=repo' "$test_dir/repo/.env"
 [ "$(stat -c '%a' "$test_dir/repo/.env")" = 600 ]
 ! find "$test_dir/repo" -maxdepth 1 -name '.env.tmp.*' -print -quit | grep -q . || { printf '%s\n' 'installer left a temporary secret file' >&2; exit 1; }
+[ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile")" = 644 ] || { printf '%s\n' 'installer left the Caddyfile unreadable by Caddy' >&2; exit 1; }
+mkdir "$test_dir/refuse-mode"
+cat > "$test_dir/refuse-mode/chmod" <<'SH'
+#!/usr/bin/env sh
+case "$2" in */infra/Caddyfile) exit 1 ;; esac
+exec /bin/chmod "$@"
+SH
+chmod +x "$test_dir/refuse-mode/chmod"
+fixture_domain=$(sed -n 's/^APP_DOMAIN=//p' "$test_dir/repo/.env")
+fixture_email=$(sed -n 's/^ACME_EMAIL=//p' "$test_dir/repo/.env")
+fixture_admin=$(sed -n 's/^Admin email: //p' "$test_dir/output")
+for entry in install.sh scripts/compose.sh; do
+  args=(version)
+  if [ "$entry" = install.sh ]; then
+    args=(--yes --domain "$fixture_domain" --email "$fixture_email" --workspace-name 'Test Workspace' --admin-email "$fixture_admin")
+  fi
+  for caddyfile_mode in 600 640 666 604; do
+    chmod "$caddyfile_mode" "$test_dir/repo/infra/Caddyfile"
+    PATH="$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null
+    [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile")" = 644 ] ||
+      { printf '%s failed to change the Caddyfile from %s to 644\n' "$entry" "$caddyfile_mode" >&2; exit 1; }
+    [ "$(stat -c '%a' "$test_dir/repo/infra/Caddyfile.cloudflare-tunnel")" = 600 ]
+  done
+  # An account without chmod permission can still use an already-correct Caddyfile.
+  PATH="$test_dir/refuse-mode:$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null
+  chmod 666 "$test_dir/repo/infra/Caddyfile"
+  if PATH="$test_dir/refuse-mode:$test_dir/bin:$PATH" "$test_dir/repo/$entry" "${args[@]}" >/dev/null 2>"$test_dir/mode.err"; then
+    printf '%s continued after chmod failed\n' "$entry" >&2; exit 1
+  fi
+  grep -Fq 'chmod 644 infra/Caddyfile' "$test_dir/mode.err"
+  chmod 644 "$test_dir/repo/infra/Caddyfile"
+done
+[ "$(stat -c '%a' "$test_dir/repo/.env")" = 600 ]
+mv "$test_dir/repo/infra/Caddyfile" "$test_dir/Caddyfile.saved"
+if PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >"$test_dir/compose-no-caddyfile.out" 2>"$test_dir/compose-no-caddyfile.err"; then
+  printf '%s\n' 'safe Compose wrapper accepted a missing Caddyfile' >&2; exit 1
+fi
+grep -Fq 'infra/Caddyfile is missing or is not a regular file' "$test_dir/compose-no-caddyfile.err"
+if PATH="$test_dir/bin:$PATH" "$test_dir/repo/install.sh" --yes --domain localhost --email acme@example.test --workspace-name 'Test Workspace' --admin-email admin@example.test >"$test_dir/install-no-caddyfile.out" 2>"$test_dir/install-no-caddyfile.err"; then
+  printf '%s\n' 'installer accepted a missing Caddyfile' >&2; exit 1
+fi
+grep -Fq 'start: infra/Caddyfile is missing or is not a regular file' "$test_dir/install-no-caddyfile.err"
+mv "$test_dir/Caddyfile.saved" "$test_dir/repo/infra/Caddyfile"
 PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >/dev/null
 if COMPOSE_PROFILES=attacker PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >"$test_dir/compose-wrapper-polluted.out" 2>"$test_dir/compose-wrapper-polluted.err"; then
   printf '%s\n' 'safe Compose wrapper accepted caller COMPOSE_PROFILES' >&2; exit 1
@@ -393,6 +460,21 @@ fi
 grep -Fq 'Git deployment checkout has tracked or untracked changes' "$test_dir/dirty-source.err"
 ! grep -Fq '[2/6]' "$test_dir/dirty-source.out"
 EXPECTED_VCS_REF=$checkout_sha FAKE_GIT_SHA=$checkout_sha PATH="$test_dir/bin:$PATH" "$test_dir/repo/install.sh" --yes --domain localhost --email acme@example.test --workspace-name 'Test Workspace' --admin-email admin@example.test >"$test_dir/checkout.out"
+# A checkout owned by another account: show Git's reason to a non-root caller, and let root
+# (for example under sudo) trust only this exact checkout.
+if FAKE_GIT_FOREIGN_OWNER=1 PATH="$test_dir/bin:$PATH" "$test_dir/repo/install.sh" --yes --domain localhost --email acme@example.test --workspace-name 'Test Workspace' --admin-email admin@example.test >"$test_dir/foreign-owner.out" 2>"$test_dir/foreign-owner.err"; then
+  printf '%s\n' 'installer accepted a checkout that Git refused to inspect' >&2; exit 1
+fi
+grep -Fq 'detected dubious ownership' "$test_dir/foreign-owner.err"
+grep -Fq 'run the installer as the account that owns the checkout, or with sudo' "$test_dir/foreign-owner.err"
+! grep -Fq '[2/6]' "$test_dir/foreign-owner.out"
+if FAKE_GIT_FOREIGN_OWNER=1 FAKE_GIT_SHA=$checkout_sha PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >"$test_dir/compose-foreign-owner.out" 2>"$test_dir/compose-foreign-owner.err"; then
+  printf '%s\n' 'safe Compose wrapper accepted a checkout that Git refused to inspect' >&2; exit 1
+fi
+grep -Fq 'detected dubious ownership' "$test_dir/compose-foreign-owner.err"
+grep -Fq 'operate the checkout as the account that owns it, or with sudo' "$test_dir/compose-foreign-owner.err"
+EXPECTED_VCS_REF=$checkout_sha FAKE_GIT_SHA=$checkout_sha FAKE_GIT_FOREIGN_OWNER=1 FAKE_UID=0 PATH="$test_dir/bin:$PATH" "$test_dir/repo/install.sh" --yes --domain localhost --email acme@example.test --workspace-name 'Test Workspace' --admin-email admin@example.test >"$test_dir/root-checkout.out"
+FAKE_GIT_SHA=$checkout_sha FAKE_GIT_FOREIGN_OWNER=1 FAKE_UID=0 PATH="$test_dir/bin:$PATH" "$test_dir/repo/scripts/compose.sh" version >/dev/null
 rmdir "$test_dir/repo/.git"
 
 audit_key_before=$(grep '^AUDIT_KEY=' "$test_dir/repo/.env")
@@ -592,10 +674,10 @@ done
 # The Tunnel mode is a separately persisted deployment boundary. Exercise it from outside the
 # checkout so relative COMPOSE_FILE handling cannot accidentally depend on the caller's cwd.
 mkdir -p "$test_dir/tunnel-repo/server/src/scripts" "$test_dir/tunnel-repo/server/src/lib/migrations" "$test_dir/tunnel-repo/infra"
-cp "$repo_dir/install.sh" "$test_dir/tunnel-repo/install.sh"
+install -m 755 "$repo_dir/install.sh" "$test_dir/tunnel-repo/install.sh"
 cp "$repo_dir/VERSION" "$test_dir/tunnel-repo/VERSION"
 cp "$repo_dir/docker-compose.cloudflare-tunnel.yml" "$test_dir/tunnel-repo/docker-compose.cloudflare-tunnel.yml"
-cp "$repo_dir/infra/Caddyfile.cloudflare-tunnel" "$test_dir/tunnel-repo/infra/Caddyfile.cloudflare-tunnel"
+install -m 600 "$repo_dir/infra/Caddyfile.cloudflare-tunnel" "$test_dir/tunnel-repo/infra/Caddyfile.cloudflare-tunnel"
 : > "$test_dir/tunnel-repo/server/src/scripts/bootstrap.ts"
 : > "$test_dir/tunnel-repo/server/src/lib/migrations/001_test.ts"
 
@@ -605,6 +687,8 @@ cp "$repo_dir/infra/Caddyfile.cloudflare-tunnel" "$test_dir/tunnel-repo/infra/Ca
 grep -Fxq 'COMPOSE_FILE=docker-compose.yml:docker-compose.cloudflare-tunnel.yml' "$test_dir/tunnel-repo/.env"
 [ "$(grep -c '^COMPOSE_FILE=' "$test_dir/tunnel-repo/.env")" -eq 1 ]
 [ "$(stat -c '%a' "$test_dir/tunnel-repo/.env")" = 600 ]
+[ "$(stat -c '%a' "$test_dir/tunnel-repo/infra/Caddyfile.cloudflare-tunnel")" = 644 ] ||
+  { printf '%s\n' 'Tunnel installer left its Caddyfile unreadable by Caddy' >&2; exit 1; }
 grep -Fq 'no host 80/443 port is published' "$test_dir/tunnel.out"
 
 # A normal retry, with no mode flag and no COMPOSE_FILE in the caller, must recover the persisted

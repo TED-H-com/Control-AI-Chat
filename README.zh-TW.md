@@ -66,6 +66,8 @@ CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
 
 營運端可授權工作區擁有者在「設定 → 程式金鑰 → 管理閘道」分配模型與上游金鑰，設定監控、封鎖、政策，以及累計、每日或每月的次數、Token 與費用上限，並核對本月帳單。使用者可建立與撤銷只顯示一次的金鑰。程式可傳送多輪訊息、接收 SSE 串流，並依授權上傳專案附件或執行工具呼叫。請參閱[伺服器設定與呼叫範例](README.md#program-keys-and-the-chat-gateway)。
 
+帳號遭停權或除役時，系統會永久撤銷該使用者的所有程式金鑰。使用者註冊、更換或移除多因素驗證（MFA）用的驗證器時也一樣。只開始設定而未完成驗證時，金鑰仍有效。重新啟用帳號無法恢復舊金鑰，請建立新金鑰並更新各程式的設定。稽核紀錄會逐筆記載金鑰的建立與撤銷，以及透過管理 API 儲存的閘道設定變更。
+
 ## 帳號與存取復原
 
 登入使用本機帳號：密碼、選用的 TOTP 多因素驗證，以及針對重複失敗的帳號鎖定。
@@ -104,6 +106,30 @@ Tunnel，可選擇受版本控制的 `install.sh --cloudflare-tunnel` 模式。�
 origin；客戶核准的 Cloudflare 帳號、Tunnel 憑證、服務與 DNS 仍須人工處理。Cloudflare 與 Vercel 無法**承載**
 應用程式本身：應用程式使用檔案型資料庫、在長時間執行的行程中以計時器執行背景工作，並在記憶體中保留已解密的
 政策狀態；這些條件在邊緣或無伺服器執行環境中都不存在。
+
+## 自架入門
+
+以下是全新部署的簡要步驟。安裝、升級與維運仍須依[完整部署指南（英文）](docs/DEPLOY.md)及
+[支援部署標準（英文）](docs/SUPPORTED-DEPLOYMENT.md)執行；不要在現有部署上重新執行安裝器來升級。
+
+1. 準備乾淨且已確認的原始碼版本、固定部署目錄、Docker Engine、Compose 外掛程式與 OpenSSL。
+   先選擇 HTTPS 入口：
+   - **Direct Caddy**：將網域的 A／AAAA 紀錄指向主機，準備 TCP 80／443 及可用的 UDP 443。
+     HTTP/3 的 UDP 443 防火牆放行為選用。
+   - **專用 Cloudflare Tunnel**：請依[完整 Tunnel 小節（英文）](docs/DEPLOY.md#dedicated-cloudflare-tunnel-path)
+     準備主機與專用 Tunnel。安裝器只設定應用程式的 loopback 入口，不會建立 Tunnel、服務、憑證或變更 DNS。
+2. 以具有 Docker 操作權限的部署帳號，在固定部署目錄內執行安裝；依所選入口擇一使用
+   `./install.sh`（Direct Caddy）或 `./install.sh --cloudflare-tunnel`（專用 Tunnel）。
+   之後的升級、備份、還原與維運都使用同一帳號，請參閱[帳號與檔案權限（英文）](docs/DEPLOY.md#accounts-and-file-modes)。
+   依提示填寫網域（小寫 ASCII）、ACME 通知信箱、工作空間名稱及第一位擁有者的信箱。
+   妥善保管安裝結束時顯示的一次性密碼；不要將密碼寫入工單或 Git。
+3. 待公開 HTTPS 可正常使用後，以安裝時建立的擁有者帳號登入，在管理介面 Providers（供應商）內加入您自己的 API 憑證。
+   模型供應商憑證不要放入 `.env` 或其他檔案。
+4. 依[驗收程序（英文）](docs/DEPLOY.md#acceptance-verification)執行
+   `scripts/verify-install.sh 'https://chat.example.com' 'owner@example.com'`，將範例網域與信箱換成實際值。
+   密碼由程式隱藏式提示讀取，不要放入指令參數。維運一律使用隨附的 `scripts/compose.sh`。
+   安裝成功不等於正式上線驗收；仍須依[支援部署標準（英文）](docs/SUPPORTED-DEPLOYMENT.md#8-acceptance-gates)
+   完成所有適用項目，包括異地備份、非正式環境還原演練及代表性負載測試。
 
 ## 程式碼庫結構
 

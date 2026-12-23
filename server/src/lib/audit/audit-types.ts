@@ -35,6 +35,8 @@ export type TargetType =
   | "violation"
   | "export"
   | "session"
+  | "gateway_key"
+  | "registration"
   | "domain"
   | "none";
 export type GateAction =

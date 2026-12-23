@@ -1,7 +1,11 @@
 import { providerStatement } from './gateway-billing.js';
+import { randomUUID } from 'node:crypto';
+import type { AuditService } from '../lib/audit/index.js';
+import {auditKeyRevocation,gatewayAuditContext,type GatewayKey} from '../lib/gateway-keys.js';
 import type Database from 'better-sqlite3';
 import type { Hono } from 'hono';
-import type { RequestPrincipal } from '../shared/api.js';
+import type { RequestPrincipal,TenantId } from '../shared/api.js';
+import { apiError } from '../lib/http/index.js';
 import type { RouteEnv } from './types.js';
 import { readPendingMicros,readUsage,createPool,type PoolGrant,type Upstream } from './gateway-pool.js';
 
@@ -12,6 +16,10 @@ export interface Grant extends PoolGrant {id:string;tenantId:string;userId:strin
   blocked?:boolean;
 }
 export interface GatewayConfig {grants:Grant[];upstreams?:Upstream[];adminTenants?:string[]}
+export interface GatewayAuth {
+  principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
+  sessionActive:(tenantId:TenantId,userId:string,sessionId:string,at:number)=>boolean;
+}
 
 function compile(db:Database.Database,config:GatewayConfig,revision=0){
   const createAssignment=createPool(db,config.upstreams??[],revision);
@@ -33,7 +41,7 @@ function compile(db:Database.Database,config:GatewayConfig,revision=0){
 type Policy={grants:Grant[];upstreams:Upstream[]};
 type Snapshot=Policy & {revision:number};
 
-export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:GatewayConfig){
+export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:GatewayConfig,audit:AuditService,{principal,sessionActive}:GatewayAuth){
   const defaults=compile(db,config);
   if(config.adminTenants!==undefined&&(!Array.isArray(config.adminTenants)||config.adminTenants.some(t=>typeof t!=='string'||!t)))throw new Error('Invalid gateway delegation');
   const delegated=new Set(config.adminTenants);
@@ -93,15 +101,22 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     compile(db,policy);
     return policy;
   }
-  const save=db.transaction((tenantId:string,userId:string,revision:number,policy:Policy)=>{
-    if((settings.get(tenantId)?.revision??0)!==revision)return false;
+  const save=(actor:RequestPrincipal,requestId:string,revision:number,policy:Policy)=>audit.transact(tx=>{
+    const {tenantId,userId}=actor,at=Date.now();
+    if(!sessionActive(tenantId,userId,actor.sessionId,at))return 'unauthenticated';
+    const owner=principal(userId,tenantId,actor.sessionId);
+    if(!owner||!canManage(owner))return 'forbidden';
+    if((settings.get(tenantId)?.revision??0)!==revision)return 'conflict';
     db.prepare(`INSERT INTO gateway_settings(tenant_id,revision,policy,author,updated_at) VALUES (?,1,?,?,?)
       ON CONFLICT(tenant_id) DO UPDATE SET revision=revision+1,policy=excluded.policy,author=excluded.author,updated_at=excluded.updated_at`)
-      .run(tenantId,JSON.stringify(policy),userId,Date.now());
-    db.prepare(`DELETE FROM gateway_keys WHERE tenant_id=? AND NOT EXISTS (
-      SELECT 1 FROM json_each(?) g WHERE g.value->>'id'=grant_id AND g.value->>'userId'=user_id)`)
-      .run(tenantId,JSON.stringify(policy.grants));
-    return true;
+      .run(tenantId,JSON.stringify(policy),userId,at);
+    const revoked=db.prepare<[string,string],GatewayKey>(`DELETE FROM gateway_keys WHERE tenant_id=? AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) g WHERE g.value->>'id'=grant_id AND g.value->>'userId'=user_id)
+      RETURNING id,user_id userId`).all(tenantId,JSON.stringify(policy.grants));
+    tx.append({...gatewayAuditContext(actor,requestId,at),action:'admin.gateway_settings_changed',
+      target:{type:'tenant',id:tenantId},metadata:{revision:revision+1}});
+    for(const key of revoked)auditKeyRevocation(tx,actor,requestId,key,'grant_removed',at);
+    return 'saved';
   });
   const path='/api/v1/gateway/admin';
   app.use(path+'/*',async(c,next)=>{
@@ -123,18 +138,26 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     }catch{return c.json({error:{message:'Statement unavailable'}},502)}
   });
   app.put(path,async c=>{
-    const {tenantId,userId}=c.get('principal');
+    const actor=c.get('principal'),{tenantId}=actor;
     const body=await c.req.json<Snapshot>().catch(()=>null);
     let policy:Policy;
     try{
       if(!body||!Number.isSafeInteger(body.revision))throw new Error();
       policy=validate(tenantId,body);
     }catch{return c.json({error:{message:'Invalid gateway policy'}},400)}
-    if(!save.immediate(tenantId,userId,body.revision,policy))return c.json({error:{message:'Reload current policy'}},409);
+    const result=save(actor,c.get('requestId')??randomUUID(),body.revision,policy);
+    if(result==='unauthenticated')return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+    if(result==='forbidden')return c.json({error:{message:'Owner delegation required'}},403);
+    if(result==='conflict')return c.json({error:{message:'Reload current policy'}},409);
     return c.json(snapshot(tenantId));
   });
-  app.delete(path+'/keys/:id',c=>{
-    db.prepare('DELETE FROM gateway_keys WHERE tenant_id=? AND id=?').run(c.get('principal').tenantId,c.req.param('id'));
+  app.delete(`${path}/keys/:id`,c=>{
+    const actor=c.get('principal');
+    audit.transact(tx=>{
+      const key=db.prepare<[string,string],GatewayKey>('DELETE FROM gateway_keys WHERE tenant_id=? AND id=? RETURNING id,user_id userId')
+        .get(actor.tenantId,c.req.param('id'));
+      if(key)auditKeyRevocation(tx,actor,c.get('requestId')??randomUUID(),key,'admin',Date.now());
+    });
     return c.body(null,204);
   });
   return {current,canManage};

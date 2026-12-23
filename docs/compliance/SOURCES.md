@@ -68,11 +68,12 @@ Accessed 2026-09-28 unless stated otherwise. Legal status descriptions are as of
 The statements about the software in the guides, the project privacy notices and the export-control note were checked against these source files for this release (v1.0.x):
 
 * [`server/src/lib/net/safe-fetch.ts`](../../server/src/lib/net/safe-fetch.ts) — configured model endpoints and guarded administrator-requested URL fetching.
-* [`server/src/app/admin/index.ts`](../../server/src/app/admin/index.ts) — configured SMTP mail send for an administrator-issued credential link; the application review list and decisions, the UTC expiry in approval invitations, and session revocation on suspension and deprovisioning.
+* [`server/src/app/admin/index.ts`](../../server/src/app/admin/index.ts) — account mail, application decisions and their audit events, invitation expiry, and session and program key revocation on suspension and deprovisioning.
 * [`server/src/lib/email/credential-mail.ts`](../../server/src/lib/email/credential-mail.ts) — workspace name, one-time link and localized expiry fields in credential mail.
 * [`server/src/lib/email/mailer.ts`](../../server/src/lib/email/mailer.ts) — TLS required for SMTP delivery.
 * [`server/src/lib/identity/credential-links.ts`](../../server/src/lib/identity/credential-links.ts) — link lifetimes, SHA-256 token hashing and supersession.
-* [`server/src/app/identity/service.ts`](../../server/src/app/identity/service.ts) — self-service reset throttling, cookies, and the sessions ended by password reset, password change and enabling or disabling TOTP.
+* [`server/src/app/identity/service.ts`](../../server/src/app/identity/service.ts) — application submission auditing, self-service reset throttling, cookies, session revocation and program key revocation on TOTP changes.
+* [`server/src/lib/gateway-keys.ts`](../../server/src/lib/gateway-keys.ts) — deletion of an account's program keys and per-key audit records.
 * [`server/src/app/identity/registration.ts`](../../server/src/app/identity/registration.ts) — application fields, client-address digest, per-address limit, 24-hour re-application block, 30-day expiry and batched deletion.
 * [`server/src/lib/migrations/002_gateway_keys.ts`](../../server/src/lib/migrations/002_gateway_keys.ts) through [`009_registration_inbox_order.ts`](../../server/src/lib/migrations/009_registration_inbox_order.ts) — tables added for program keys, gateway usage counters, gateway settings, stream leases and applications.
 * [`server/src/routes/gateway.ts`](../../server/src/routes/gateway.ts) — program-key issuance, hashing and authentication, gateway request handling and the per-request log line.

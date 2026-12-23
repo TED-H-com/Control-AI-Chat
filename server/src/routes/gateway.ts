@@ -1,11 +1,13 @@
 import { GatewayTools,toolHistory } from './gateway-tools.js';
-import { mountAdmin,type GatewayConfig,type Grant } from './gateway-admin.js';
+import { mountAdmin,type GatewayAuth,type GatewayConfig,type Grant } from './gateway-admin.js';
 import { createHash,randomBytes,randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import type { RequestPrincipal,TenantId,StreamEvent } from '../shared/api.js';
 import type { ChatMessage } from '../lib/providers/types.js';
-import type { TenantContext } from '../lib/http/index.js';
+import { apiError,type TenantContext } from '../lib/http/index.js';
+import type { AuditService } from '../lib/audit/index.js';
+import {auditKeyRevocation,gatewayAuditContext,type GatewayKey} from '../lib/gateway-keys.js';
 import { RateLimiter } from '../lib/governance/rateLimit.js';
 import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
 import { createChatRoutes,type ChatPipelineServices } from './chat.js';
@@ -13,20 +15,20 @@ import { mountDefinitions } from './http.js';
 import { routeDefinitions } from './catalog.js';
 import type { RouteEnv,RouteServices } from './types.js';
 
-interface Options {
+interface Options extends GatewayAuth {
   db:Database.Database;
+  audit:AuditService;
   chat:ChatPipelineServices;
   files?:RouteServices;
   forTenant:(scope:{tenantId:TenantId})=>TenantContext['db'];
-  principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
   config:GatewayConfig;
 }
 type KeyRow={id:string;tenant_id:string;user_id:string;grant_id:string};
 const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
 const error=(message:string)=>({error:{message,type:'gateway_error'}});
 
-export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,principal,config}:Options){
-  const {current,canManage}=mountAdmin(app,db,config);
+export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,principal,sessionActive,config}:Options){
+  const {current,canManage}=mountAdmin(app,db,config,audit,{principal,sessionActive});
   const owns=(g:Grant,p:RequestPrincipal)=>g.tenantId===p.tenantId&&g.userId===p.userId;
   const path='/api/v1/gateway/keys';
   app.use(path+'/*',async(c,next)=>{
@@ -42,18 +44,29 @@ export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,princip
   app.post(path,async c=>{
     const p=c.get('principal');
     const body=await c.req.json().catch(()=>null);
-    const grant=current(p.tenantId).get(body?.grant);
-    if(!grant||grant.blocked||!owns(grant,p))return c.json(error('Grant unavailable'),403);
-    const id=randomUUID(),token='gw_'+randomBytes(32).toString('base64url');
-    const result=db.prepare(`INSERT INTO gateway_keys(id,tenant_id,user_id,grant_id,digest,created_at)
-      SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM gateway_keys WHERE tenant_id=? AND user_id=?)<20`)
-      .run(id,p.tenantId,p.userId,grant.id,digest(token),Date.now(),p.tenantId,p.userId);
-    if(!result.changes)return c.json(error('Revoke an existing key first'),409);
-    return c.json({id,token},201);
+    return audit.transact(tx=>{
+      const at=Date.now();
+      if(!sessionActive(p.tenantId,p.userId,p.sessionId,at))return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+      const grant=current(p.tenantId).get(body?.grant);
+      if(!grant||grant.blocked||!owns(grant,p)||!principal(p.userId,p.tenantId,p.sessionId)?.permissions.has('chat:use'))
+        return c.json(error('Grant unavailable'),403);
+      const id=randomUUID(),token='gw_'+randomBytes(32).toString('base64url');
+      const result=db.prepare(`INSERT INTO gateway_keys(id,tenant_id,user_id,grant_id,digest,created_at)
+        SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM gateway_keys WHERE tenant_id=? AND user_id=?)<20`)
+        .run(id,p.tenantId,p.userId,grant.id,digest(token),at,p.tenantId,p.userId);
+      if(!result.changes)return c.json(error('Revoke an existing key first'),409);
+      tx.append({...gatewayAuditContext(p,c.get('requestId')??randomUUID(),at),action:'identity.gateway_key_created',
+        subjectUserId:p.userId,target:{type:'gateway_key',id},metadata:{}});
+      return c.json({id,token},201);
+    });
   });
-  app.delete(path+'/:id',c=>{
+  app.delete(`${path}/:id`,c=>{
     const p=c.get('principal');
-    db.prepare('DELETE FROM gateway_keys WHERE tenant_id=? AND user_id=? AND id=?').run(p.tenantId,p.userId,c.req.param('id'));
+    audit.transact(tx=>{
+      const key=db.prepare<[string,string,string],GatewayKey>('DELETE FROM gateway_keys WHERE tenant_id=? AND user_id=? AND id=? RETURNING id,user_id userId')
+        .get(p.tenantId,p.userId,c.req.param('id'));
+      if(key)auditKeyRevocation(tx,p,c.get('requestId')??randomUUID(),key,'self',Date.now());
+    });
     return c.body(null,204);
   });
 

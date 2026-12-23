@@ -58,8 +58,8 @@
         "zh": "使用自己的供應商憑證"
       },
       {
-        "en": "Public source v1.0.1",
-        "zh": "公開原始碼 v1.0.1"
+        "en": "Public source v1.0.2",
+        "zh": "公開原始碼 v1.0.2"
       }
     ],
     "visual": {
@@ -254,8 +254,8 @@
       "zh": "公開原始碼，自行部署使用。"
     },
     "intro": {
-      "en": "Version 1.0.0 was the first tagged release. Install version 1.0.1 from source on a server you operate. This repository does not supply a hosted service.",
-      "zh": "1.0.0 是首個加上版本標籤的發行版。請在自己管理的主機上從原始碼安裝 1.0.1。這個儲存庫不提供託管服務。"
+      "en": "Version 1.0.0 was the first tagged release. Install version 1.0.2 from source on a server you operate. This repository does not supply a hosted service.",
+      "zh": "1.0.0 是首個加上版本標籤的發行版。請在自己管理的主機上從原始碼安裝 1.0.2。這個儲存庫不提供託管服務。"
     },
     "works": [
       {
@@ -288,7 +288,7 @@
         "en": "Version",
         "zh": "版本"
       },
-      "value": "1.0.1"
+      "value": "1.0.2"
     },
     {
       "label": {
