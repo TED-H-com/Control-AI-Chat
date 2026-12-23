@@ -105,6 +105,30 @@ origin；客戶核准的 Cloudflare 帳號、Tunnel 憑證、服務與 DNS 仍�
 應用程式本身：應用程式使用檔案型資料庫、在長時間執行的行程中以計時器執行背景工作，並在記憶體中保留已解密的
 政策狀態；這些條件在邊緣或無伺服器執行環境中都不存在。
 
+## 自架入門
+
+以下是全新部署的簡要步驟。安裝、升級與維運仍須依[完整部署指南（英文）](docs/DEPLOY.md)及
+[支援部署標準（英文）](docs/SUPPORTED-DEPLOYMENT.md)執行；不要在現有部署上重新執行安裝器來升級。
+
+1. 準備乾淨且已確認的原始碼版本、固定部署目錄、Docker Engine、Compose 外掛程式與 OpenSSL。
+   先選擇 HTTPS 入口：
+   - **Direct Caddy**：將網域的 A／AAAA 紀錄指向主機，準備 TCP 80／443 及可用的 UDP 443。
+     HTTP/3 的 UDP 443 防火牆放行為選用。
+   - **專用 Cloudflare Tunnel**：請依[完整 Tunnel 小節（英文）](docs/DEPLOY.md#dedicated-cloudflare-tunnel-path)
+     準備主機與專用 Tunnel。安裝器只設定應用程式的 loopback 入口，不會建立 Tunnel、服務、憑證或變更 DNS。
+2. 以具有 Docker 操作權限的部署帳號，在固定部署目錄內執行安裝；依所選入口擇一使用
+   `./install.sh`（Direct Caddy）或 `./install.sh --cloudflare-tunnel`（專用 Tunnel）。
+   之後的升級、備份、還原與維運都使用同一帳號，請參閱[帳號與檔案權限（英文）](docs/DEPLOY.md#accounts-and-file-modes)。
+   依提示填寫網域（小寫 ASCII）、ACME 通知信箱、工作空間名稱及第一位擁有者的信箱。
+   妥善保管安裝結束時顯示的一次性密碼；不要將密碼寫入工單或 Git。
+3. 待公開 HTTPS 可正常使用後，以安裝時建立的擁有者帳號登入，在管理介面 Providers（供應商）內加入您自己的 API 憑證。
+   模型供應商憑證不要放入 `.env` 或其他檔案。
+4. 依[驗收程序（英文）](docs/DEPLOY.md#acceptance-verification)執行
+   `scripts/verify-install.sh 'https://chat.example.com' 'owner@example.com'`，將範例網域與信箱換成實際值。
+   密碼由程式隱藏式提示讀取，不要放入指令參數。維運一律使用隨附的 `scripts/compose.sh`。
+   安裝成功不等於正式上線驗收；仍須依[支援部署標準（英文）](docs/SUPPORTED-DEPLOYMENT.md#8-acceptance-gates)
+   完成所有適用項目，包括異地備份、非正式環境還原演練及代表性負載測試。
+
 ## 程式碼庫結構
 
 | 路徑 | 內容 |

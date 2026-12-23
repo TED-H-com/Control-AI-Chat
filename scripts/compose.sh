@@ -29,6 +29,8 @@ unset RETENTION_ENFORCEMENT_ENABLED NODE_ENV APP_VERSION VCS_REF
 [ -f "$env_file" ] || die 'the deployment .env is missing'
 [ ! -L "$env_file" ] || die '.env must be a regular file, not a symbolic link'
 [ "$(stat -c '%a' "$env_file")" = 600 ] || die '.env must have mode 600'
+[ -r "$env_file" ] ||
+  die '.env is not readable by this account; operate the deployment as the account that owns it, or with sudo if it was installed with sudo'
 
 compose_controls=$(grep -E '^[[:space:]]*(export[[:space:]]+)?COMPOSE_[A-Z0-9_]+[[:space:]]*[:=]' "$env_file" || true)
 noncanonical_compose_controls=$(printf '%s\n' "$compose_controls" |
@@ -44,19 +46,32 @@ compose_project=${compose_project#COMPOSE_PROJECT_NAME=}
 
 compose_file_count=$(grep -c '^COMPOSE_FILE=' "$env_file" || true)
 [ "$compose_file_count" -le 1 ] || die '.env contains more than one COMPOSE_FILE entry'
+caddyfile=infra/Caddyfile
 if [ "$compose_file_count" -eq 1 ]; then
   [ "$(grep '^COMPOSE_FILE=' "$env_file")" = "COMPOSE_FILE=$cloudflare_compose_files" ] ||
     die '.env selects an unsupported Compose file set'
   export COMPOSE_FILE=$cloudflare_compose_files
+  caddyfile=infra/Caddyfile.cloudflare-tunnel
 else
   export COMPOSE_FILE=docker-compose.yml
 fi
 export COMPOSE_PROJECT_NAME=$compose_project
 
+# Git refuses a checkout owned by another account, and under sudo it compares the owner with
+# SUDO_UID. As root, trust only this checkout, whose code this run already executes.
+checkout_git() {
+  if [ "$(id -u)" = 0 ]; then
+    git -c safe.directory="$repo_dir" -C "$repo_dir" "$@"
+  else
+    git -C "$repo_dir" "$@"
+  fi
+}
+
 if [ -e "$repo_dir/.git" ]; then
   command -v git >/dev/null 2>&1 || die 'git is required to verify this deployment checkout'
-  source_status=$(git -C "$repo_dir" status --porcelain --untracked-files=all 2>/dev/null) ||
-    die 'could not inspect the deployment checkout state'
+  # Keep Git's own message, such as dubious ownership, visible.
+  source_status=$(checkout_git status --porcelain --untracked-files=all) ||
+    die 'could not inspect the deployment checkout state; operate the checkout as the account that owns it, or with sudo'
   [ -z "$source_status" ] ||
     die 'the Git deployment checkout has tracked or untracked changes; operate only the exact reviewed release source'
 fi
@@ -66,10 +81,18 @@ release_version=$(tr -d '[:space:]' < "$repo_dir/VERSION" 2>/dev/null) ||
 [[ "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'VERSION must contain one semantic version'
 vcs_ref=v$release_version
 if [ -e "$repo_dir/.git" ]; then
-  vcs_ref=$(git -C "$repo_dir" rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
+  vcs_ref=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) ||
     die 'this Git checkout does not have a resolvable HEAD commit'
 fi
 export APP_VERSION=$release_version VCS_REF=$vcs_ref
+
+# An upgrade under umask 077 or 027 can rewrite the Caddyfile without read access for others.
+# Caddy then fails to start under userns-remap or rootless Docker; see install.sh.
+[ -f "$repo_dir/$caddyfile" ] && [ ! -L "$repo_dir/$caddyfile" ] ||
+  die "$caddyfile is missing or is not a regular file"
+if [ -z "$(find "$repo_dir/$caddyfile" -perm -0004 -print)" ]; then
+  chmod 644 "$repo_dir/$caddyfile" || die "could not set mode 644 on $caddyfile for Caddy"
+fi
 
 cd "$repo_dir"
 exec docker compose "$@"

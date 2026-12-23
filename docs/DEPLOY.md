@@ -20,7 +20,8 @@ successful installer exit is not a substitute for its acceptance gates.
   TCP. The dedicated Cloudflare Tunnel path instead needs Docker Engine 28.0.0 or
   newer, Docker Compose 2.24.4 or newer, Python 3, and free loopback TCP port 18080; it opens no inbound
   web port. Add the deployment user to the `docker` group and start a new login shell after
-  installing Docker, or run the installer with `sudo`.
+  installing Docker, or run the installer with `sudo`. Use the same account for every later
+  operation; see [Accounts and file modes](#accounts-and-file-modes).
 - A domain. For standard Caddy, its A and/or AAAA record points to the host. For a dedicated,
   locally managed Cloudflare Tunnel, its DNS route points to that tunnel. Public HTTPS is required
   for the secure, host-only session cookie in either mode. Supply the hostname in lowercase ASCII;
@@ -33,6 +34,34 @@ successful installer exit is not a substitute for its acceptance gates.
 
 Cloud-specific starting points are available for [AWS](cloud/aws.md), [Azure](cloud/azure.md),
 [Google Cloud](cloud/gcp.md), and [Oracle Cloud](cloud/oracle.md).
+
+### Accounts and file modes
+
+Use one account for the deployment directory: either a member of the `docker` group who owns it,
+or root through `sudo`. Run the installer, `scripts/compose.sh`, `scripts/verify-install.sh`,
+upgrades, backups, and restores as that account. Do not mix the two. Under `sudo` the installer
+writes `.env` as root with mode 600, and the scripts then stop for any other account with
+`.env is not readable by this account`.
+
+- **Git checkout.** When a script runs as root, it trusts only the deployment directory for that
+  Git command (`git -c safe.directory=<deployment directory>`), so the clean-checkout check passes
+  whichever account owns the checkout, including after `su -` or a root login. This needs a Git
+  release that accepts `safe.directory` on the command line, such as 2.39 or later; Ubuntu Server
+  24.04 LTS ships one. A non-root account cannot use a checkout owned by another account: the
+  script shows Git's `dubious ownership` message and stops. Do not add a global `safe.directory`
+  exception instead.
+- **Source archive.** Extract the archive as the same account. With `sudo`, add
+  `--no-same-owner` so that root owns the files rather than the user IDs recorded in the archive.
+- **umask.** The scripts do not depend on the caller's umask, such as `022`, `027`, or `077`.
+  `.env` is always mode 600, and the backup procedure below sets `umask 077` for the files it
+  writes. Caddy reads its bind-mounted Caddyfile as root inside its container, so `install.sh`
+  and `scripts/compose.sh` set the selected `infra/Caddyfile` or
+  `infra/Caddyfile.cloudflare-tunnel` to mode 644. These two files contain no secrets.
+- **Docker user namespaces.** With `userns-remap`, root in the Caddy container maps to an
+  unprivileged host ID and cannot override file modes on the checkout. Mode 644 on the Caddyfile
+  lets that root read it. With rootless Docker, the account that runs the daemon must own the
+  deployment directory and perform every operation. The repository's tests do not run against
+  either daemon mode.
 
 ## The short path
 
@@ -285,6 +314,10 @@ with a restrictive umask such as `077` or `027`. Install 1.0.1 or later. With 1.
 files must be readable by others and the source directories traversable by others before
 the build. Keep `.env` at mode 600.
 
+If the Caddy container keeps restarting and its log shows `open /etc/caddy/Caddyfile: permission
+denied`, run `scripts/compose.sh up -d` as the deployment account. The wrapper sets the selected
+Caddyfile to mode 644 before it starts Compose.
+
 ## Lost access
 
 In production, `APP_ORIGIN` is required at startup and is used to build setup and password-reset
@@ -310,7 +343,7 @@ that user's sessions.
 
 Keep the deployment directory, the mode-600 `.env`, its recorded `COMPOSE_PROJECT_NAME`, and the matching data volume together for every upgrade. Never override the project identity with `docker compose -p`, and never start the upgraded source from a differently named directory.
 
-Before changing the release source, create the complete offline backup described below and copy it off-host. Then update the reviewed Git checkout in place, or extract the source archive over the same deployment directory. For a Git checkout, select the reviewed release tag rather than an arbitrary branch head.
+Before changing the release source, create the complete offline backup described below and copy it off-host. Then update the reviewed Git checkout in place, or extract the source archive over the same deployment directory, as the [deployment account](#accounts-and-file-modes). For a Git checkout, select the reviewed release tag rather than an arbitrary branch head.
 
 Build and start through the safe Compose wrapper, then verify readiness and the public boundary:
 
@@ -346,6 +379,7 @@ image-build context can never receive the copied `.env`:
 ```bash
 (
   set -euo pipefail
+  umask 077
   deployment_dir=$(pwd -P)
   test ! -L .env
   test -f .env
@@ -416,7 +450,10 @@ that the running app actually mounts that project's exact named volume before de
   test ! -L .env
   test -f .env
   test "$(stat -c '%a' .env)" = 600
-  test "$(stat -c '%a' "$backup_dir/deployment.env")" = 600
+  if test "$(stat -c '%a' "$backup_dir/deployment.env")" != 600; then
+    printf '%s\n' 'deployment.env in the backup must be mode 600; copy it without widening its mode, or run chmod 600 on it after checking that nobody else could read it' >&2
+    exit 1
+  fi
   test "$(grep -c '^COMPOSE_PROJECT_NAME=' .env || true)" = 1
   test "$(grep -c '^COMPOSE_PROJECT_NAME=' "$backup_dir/deployment.env" || true)" = 1
   test "$(grep -c '^COMPOSE_FILE=' "$backup_dir/deployment.env" || true)" -le 1

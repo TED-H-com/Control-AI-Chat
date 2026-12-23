@@ -131,7 +131,9 @@ done
 step 1 'Create a history-free archive from the exact committed revision'
 git -C "$repo_dir" archive --format=tar HEAD | tar -xf - -C "$deployment_dir"
 [ ! -e "$deployment_dir/.git" ] || die 'release archive unexpectedly contains Git history'
-[ -x "$deployment_dir/install.sh" ] || die 'release archive lost installer execute permission'
+for entry_point in install.sh scripts/compose.sh scripts/verify-install.sh scripts/smoke.sh; do
+  [ -x "$deployment_dir/$entry_point" ] || die "release archive lost execute permission on $entry_point"
+done
 
 step 2 'Run the real installer with fresh secrets and the loopback-only Tunnel profile'
 # Keep the captured bootstrap password out of xtrace even if a maintainer launches this gate with
@@ -166,6 +168,9 @@ printf '%s\n' \
   '    header_up Host localhost' \
   '  }' \
   '}' > "$proxy_config"
+# The proxy runs as root without CAP_DAC_OVERRIDE, so under umask 077 or 027 it could not read
+# a file owned by a non-root caller. The file contains no secrets.
+chmod 644 "$proxy_config"
 docker run -d --name "$proxy_name" --network host --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges:true --tmpfs /config --tmpfs /data \
   -v "$proxy_config:/etc/caddy/Caddyfile:ro" \
@@ -201,12 +206,14 @@ install -d -m 700 "$backup_dir"
 case "$backup_dir/" in "$deployment_dir/"*) die 'backup staging unexpectedly landed inside the deployment source' ;; esac
 install -m 600 "$deployment_dir/.env" "$backup_dir/deployment.env"
 (
+  umask 077
   cd "$deployment_dir"
   scripts/compose.sh stop app >/dev/null
   scripts/compose.sh run --rm --no-deps -T --entrypoint tar app -C /data -czf - . > "$backup_dir/data.tar.gz"
   scripts/compose.sh start app >/dev/null
 )
-(cd "$backup_dir" && sha256sum deployment.env data.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd "$backup_dir" && umask 077 && sha256sum deployment.env data.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+[ "$(stat -c '%a' "$backup_dir/data.tar.gz")" = 600 ] || die 'backup archive is not mode 600'
 (
   cd "$deployment_dir"
   target_project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env)
