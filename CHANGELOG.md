@@ -5,6 +5,21 @@ use ISO 8601.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-23
+
+### Added
+
+- `scripts/test-image-umask.sh` builds and starts the app from a checkout made under `umask 077`.
+  It checks database health, the release version, file access, the sign-in page and a public
+  asset. The verification workflow runs it on every pull request.
+
+### Fixed
+
+- After a build from a checkout created with `umask 077` or `027`, the app container could keep
+  restarting with `ERR_INVALID_PACKAGE_CONFIG` and `permission denied` on `/app/server/package.json`.
+  Public assets could also be unreadable. The image build now adds missing read and directory
+  traversal permissions under `/app` and checks access as `node` before the build finishes.
+
 ## [1.0.0] - 2026-12-23
 
 First tagged release. Install it from source on a server you operate. It adds two opt-in ways into
@@ -131,4 +146,5 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - A program key stays valid when its owner's account is reactivated or its second factor changes.
   Revoke the key in Settings or through the gateway administration API to end it.
 
+[1.0.1]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.1
 [1.0.0]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.0
