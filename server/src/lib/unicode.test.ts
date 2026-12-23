@@ -35,6 +35,10 @@ test('a long run of combining marks is normalized in pieces of at most 30 marks'
   assert.deepEqual(pieces(text),expected);
   for(const form of FORMS)assert.equal(normalizeBounded(text,form),expected.map(piece=>piece.normalize(form)).join(''));
   assert.equal(normalizeBounded(text,'NFC').endsWith('b́'.normalize('NFC')),true);
+  // The 31st mark of a run is the first that is cut off: a dot below at that place stays behind the accents.
+  const base='z'.repeat(1000)+'a';
+  assert.equal(normalizeBounded(base+'\u0301'.repeat(30)+'\u0323','NFC').charAt(1000),'\u00e1');
+  assert.equal(normalizeBounded(base+'\u0301'.repeat(29)+'\u0323','NFC').charAt(1000),'\u1ea1');
 });
 
 test('the only letters that turn into reordering marks are the two halfwidth sound marks',()=>{

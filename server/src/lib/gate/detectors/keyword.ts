@@ -1,11 +1,15 @@
-import { performance } from 'node:perf_hooks';import { AhoCorasick } from '../aho-corasick.js';import { cpSpan,joinsCluster,normalizeTerm,normalizeText,wellFormed } from '../normalize.js';import { applicableRules,makeMatch } from '../match.js';import type { Detector,DetectorMatch,GateContext,ResolvedRule,TextSpan } from '../types.js';
+import { performance } from 'node:perf_hooks';import { AhoCorasick } from '../aho-corasick.js';import { MAX_ATTACHED,codePointIndex,composeCluster,cpSpan,joinsCluster,normalizeTerm,normalizeText,wellFormed } from '../normalize.js';import { applicableRules,makeMatch } from '../match.js';import type { Detector,DetectorMatch,GateContext,ResolvedRule,TextSpan } from '../types.js';
 interface KeywordConfig {terms:string[];regexes:string[];caseSensitive:boolean;unicodeNormalize:boolean;wholeWord:boolean;allowSeparators:boolean;maxMatches:number}
 // One compiled entry for each rule. A new revision replaces the old one, and the rule that was used
 // longest ago leaves when the cache is full.
 const CACHE_LIMIT=1024,cache=new Map<string,{revision:number;terms:string[];aho:AhoCorasick|null;regexes:RegExp[];eligible:string[];compactAho:AhoCorasick|null}>();
+export function getKeywordCacheSize():number {return cache.size}
+// The most hits, or places of hits, that the last search held at one time.
+let held=0;
+export function getKeywordHitsHeld():number {return held}
 /** Tenant regexes remain fail-closed until a linear-time RE2 engine is available on ARM64. */
 export function validateRegex(source:string):void {void source;throw new Error('gate_regex_engine_unavailable')}
-function config(rule:ResolvedRule):KeywordConfig {const c=rule.config;const terms=Array.isArray(c.terms)&&c.terms.every(x=>typeof x==='string')?c.terms:[];const regexes=Array.isArray(c.regexes)&&c.regexes.every(x=>typeof x==='string')?c.regexes:[];if(terms.length>50000||regexes.length>200)throw new Error('gate_keyword_limit');for(const term of terms){const n=Array.from(term).length;if(n<2||n>256)throw new Error('gate_invalid_term')}for(const regex of regexes)validateRegex(regex);return {terms,regexes,caseSensitive:c.caseSensitive===true,unicodeNormalize:c.unicodeNormalize!==false,wholeWord:c.wholeWord===true,allowSeparators:c.allowSeparators===true,maxMatches:typeof c.maxMatches==='number'?Math.max(1,Math.min(1000,c.maxMatches)):100}}
+function config(rule:ResolvedRule):KeywordConfig {const c=rule.config;const terms=Array.isArray(c.terms)&&c.terms.every(x=>typeof x==='string')?c.terms:[];const regexes=Array.isArray(c.regexes)&&c.regexes.every(x=>typeof x==='string')?c.regexes:[];if(terms.length>50000||regexes.length>200)throw new Error('gate_keyword_limit');for(const term of terms){const n=Array.from(term).length;if(n<2||n>256)throw new Error('gate_invalid_term')}for(const regex of regexes)validateRegex(regex);return {terms,regexes,caseSensitive:c.caseSensitive===true,unicodeNormalize:c.unicodeNormalize!==false,wholeWord:c.wholeWord===true,allowSeparators:c.allowSeparators===true,maxMatches:typeof c.maxMatches==='number'&&!Number.isNaN(c.maxMatches)?Math.max(1,Math.min(1000,Math.ceil(c.maxMatches))):100}}
 const CJK=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u,SEPARATOR=/[\p{Z}\p{P}\p{Cf}]/u,MAX_SEPARATOR_GAP=3;function separatorEligible(term:string):boolean{const length=Array.from(term).length;return length>=5||(length>=2&&CJK.test(term))}
 function compiled(rule:ResolvedRule,c:KeywordConfig){
   let item=cache.get(rule.id);
@@ -14,9 +18,15 @@ function compiled(rule:ResolvedRule,c:KeywordConfig){
     // Terms that normalize alike are one term.
     const terms=[...new Set(c.terms.map(term=>normalizeTerm(term,c.caseSensitive)))];
     // A term without its separators is searched as it stands and normalized again: a mark may now follow
-    // its base, and text is read both ways.
-    const bare=c.allowSeparators?terms.map(term=>Array.from(term).filter(point=>!SEPARATOR.test(point)).join('')).filter(separatorEligible):[];
-    const eligible=[...new Set([...bare,...bare.map(term=>normalizeTerm(term,c.caseSensitive))])];
+    // its base, and text is read both ways. A term is long enough for this if either form is, or its
+    // lowercase spelling, where `İ` is two code points and a capital may keep a mark apart.
+    const strip=(term:string)=>Array.from(term).filter(point=>!SEPARATOR.test(point)).join('');
+    const eligible=[...new Set(c.allowSeparators?c.terms.flatMap(term=>{
+      const form=strip(normalizeTerm(term,c.caseSensitive)),forms=[form,normalizeTerm(form,c.caseSensitive)];
+      if(forms.some(separatorEligible))return forms;
+      const spelled=wellFormed(term).normalize('NFKC');
+      return separatorEligible(strip(c.caseSensitive?spelled:spelled.toLocaleLowerCase('und')))?forms:[];
+    }):[])];
     item={revision:rule.revision,terms,aho:terms.length>=32?new AhoCorasick(terms):null,regexes:c.regexes.map(x=>new RegExp(x,`gu${c.caseSensitive?'':'i'}`)),eligible,compactAho:terms.length>=32&&eligible.length?new AhoCorasick(eligible):null};
   }
   cache.set(rule.id,item);
@@ -29,38 +39,61 @@ function boundary(points:string[],start:number,end:number):boolean{return (start
  * points, and `breaks` counts the gaps of more than `MAX_SEPARATOR_GAP` separators up to each of them.
  */
 interface Compact {text:string;first:number[];last:number[];breaks:number[];joins:boolean}
-// A mark, or a Hangul vowel or final, that separators keep away from its base can be read with the base or
-// on its own. Without `join` it stays a code point of its own, and `joins` tells whether there is one that
-// could join. With `join` it is composed with the base, so that `ｶ-ﾞ` reads as `ガ`, and `joins` tells
-// whether that happened. In text that ignores case an `i` takes up its dot, as it does without a separator.
-function withoutSeparators(points:readonly string[],join:boolean,dotted:boolean):Compact {
+// A mark, or a Hangul vowel or final, that at most `MAX_SEPARATOR_GAP` separators keep away from the
+// cluster before it can be read with that cluster or on its own. Without `join` it stays a code point of
+// its own, and `joins` tells whether there is one that could join. With `join` such a cluster is composed
+// again as the normalizer composes one, so that `ｶ-ﾞ` reads as `ガ`: `joins` tells whether any cluster
+// changed, and every code point of a changed cluster stands for the whole of it. A cluster takes at most
+// `MAX_ATTACHED` marks here too, which bounds both the work and the text behind one code point.
+function withoutSeparators(points:readonly string[],join:boolean,folded:boolean):Compact {
   const kept:string[]=[],first:number[]=[],last:number[]=[],breaks:number[]=[];
-  let joins=false;
+  // The cluster in progress starts at `base` in `kept`, `marks` counts what joined it and `apart` tells
+  // whether separators stand inside it. `previous` is the place of the last kept code point.
+  let joins=false,base=0,marks=0,apart=false,previous=-1;
+  function close():void {
+    if(!apart)return;
+    apart=false;
+    const cluster=kept.slice(base).join(''),whole=composeCluster(cluster,folded);
+    if(whole===cluster)return;
+    const from=first[base]!,gaps=breaks[base]!;
+    kept.length=first.length=last.length=breaks.length=base;
+    for(const point of whole){kept.push(point);first.push(from);last.push(previous);breaks.push(gaps)}
+    joins=true;
+  }
   points.forEach((point,index)=>{
     if(SEPARATOR.test(point))return;
-    const top=kept.length-1,gap=top<0?0:index-last[top]!-1;
-    if(gap>0&&gap<=MAX_SEPARATOR_GAP&&joinsCluster(point)){
-      if(!join)joins=true;
-      else{
-        const both=dotted&&kept[top]==='i'&&point==='\u0307'?'i':(kept[top]!+point).normalize('NFC');
-        if(both.length===(both.codePointAt(0)!>0xffff?2:1)){kept[top]=both;last[top]=index;joins=true;return}
-      }
+    const gap=previous<0?0:index-previous-1;
+    if(previous>=0&&gap<=MAX_SEPARATOR_GAP&&marks<MAX_ATTACHED&&joinsCluster(point)){
+      marks++;
+      if(gap>0){if(join)apart=true;else joins=true}
+    }else{
+      close();
+      base=kept.length;
+      marks=0;
     }
+    const top=kept.length-1;
     kept.push(point);
     first.push(index);
     last.push(index);
-    breaks.push((breaks[top]??0)+(gap>MAX_SEPARATOR_GAP?1:0));
+    breaks.push((top<0?0:breaks[top]!)+(gap>MAX_SEPARATOR_GAP?1:0));
+    previous=index;
   });
+  close();
   return {text:kept.join(''),first,last,breaks,joins};
 }
 // A rule that rewrites fails closed when one message part holds more hits than this.
 const MAX_REWRITE_MATCHES=10000;
+const inOrder=(a:TextSpan,b:TextSpan)=>a.start-b.start||a.end-b.end;
 function keywordSpans(text:string,c:KeywordConfig,built:ReturnType<typeof compiled>,limit:number,rewrites:boolean){
   // A term holds U+FFFD for an unpaired surrogate, so the text that is searched does too.
   const normalized=normalizeText(text),kind=c.caseSensitive?'nfkc':'folded',view=wellFormed(normalized[kind]),points=Array.from(view);
   const spans:TextSpan[]=[],seen=new Set<string>();
-  // A capped rule with separators reports the hits that start first, whichever search finds them.
+  held=0;
+  // A capped rule with separators reports the hits that start first, whichever search finds them. It holds
+  // at most twice its limit: `last` is the last of the hits that stay, and an occurrence behind it is
+  // counted and not kept.
   const sorted=c.allowSeparators&&!rewrites;
+  let last:TextSpan|undefined;
   // 0: not an occurrence. 1: a new occurrence. 2: an occurrence that is already reported.
   function accept(start:number,end:number,compact?:Compact):0|1|2 {
     if(compact){
@@ -72,8 +105,17 @@ function keywordSpans(text:string,c:KeywordConfig,built:ReturnType<typeof compil
     // Two terms, or two hits inside one source character, can name the same source span.
     const span=normalized.toOriginalSpan({start,end},kind),key=`${span.start}:${span.end}`;
     if(seen.has(key))return 2;
+    if(last&&inOrder(span,last)>0)return 1;
     seen.add(key);
     spans.push(span);
+    held=Math.max(held,spans.length,seen.size);
+    if(sorted&&spans.length>=limit*2){
+      spans.sort(inOrder);
+      spans.length=limit;
+      last=spans[limit-1];
+      seen.clear();
+      for(const kept of spans)seen.add(`${kept.start}:${kept.end}`);
+    }
     return 1;
   }
   function search(input:string,compact?:Compact){
@@ -84,17 +126,21 @@ function keywordSpans(text:string,c:KeywordConfig,built:ReturnType<typeof compil
       let count=0,stop=Infinity;
       aho.search(input,1,match=>{
         if(match.end>=stop)return true;
-        if(accept(match.start,match.end,compact)===1&&++count===limit)stop=match.end+aho.longest;
+        if(accept(match.start,match.end,compact)===1&&++count>=limit&&stop===Infinity)stop=match.end+aho.longest;
         return false;
       });
       return;
     }
     if(aho){aho.search(input,limit-spans.length,match=>accept(match.start,match.end,compact)===1);return}
+    // One index serves every hit in this input: asking for it by the text again would look the text up
+    // among the other long strings of this search each time.
+    let index:ReturnType<typeof codePointIndex>|undefined;
     for(const term of compact?built.eligible:built.terms){
       // In a sorted search each term brings its own first `limit` hits.
       let at=0,count=sorted?0:spans.length;
       while(count<limit&&(at=input.indexOf(term,at))>=0){
-        const span=cpSpan(input,at,at+term.length),found=accept(span.start,span.end,compact);
+        index??=codePointIndex(input);
+        const found=accept(index.toCodePointOffset(at),index.toCodePointOffset(at+term.length),compact);
         if(found===1)count++;
         // A rewrite has to cover overlapping occurrences, and a rejected candidate can overlap a valid
         // one. Otherwise the search continues after the occurrence it found.
@@ -110,7 +156,7 @@ function keywordSpans(text:string,c:KeywordConfig,built:ReturnType<typeof compil
       const joined=withoutSeparators(points,true,!c.caseSensitive);
       if(joined.joins)search(joined.text,joined);
     }
-    spans.sort((a,b)=>a.start-b.start||a.end-b.end);
+    spans.sort(inOrder);
   }
   return spans;
 }
