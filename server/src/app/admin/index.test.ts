@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {existsSync} from 'node:fs';
+import {existsSync,readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {config} from '../../config.js';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -10,6 +10,7 @@ import { prepareConsoleStatements } from './capabilities.js';
 import { prepareAnalyticsStatements } from './analytics.js';
 import { prepareNudgeStatements } from './nudges.js';
 import { createDirectoryReader } from './directory.js';
+import { createSession, revokeSession } from '../../lib/identity/sessions.js';
 import { runMigrations } from '../../lib/migrations/index.js';
 import { seedDefaultPolicy } from '../../lib/gate/default-policy.js';
 import { DefaultGateEngine, deterministicDetectors, StatelessGateVault, resolvePolicy } from '../../lib/gate/index.js';
@@ -152,9 +153,41 @@ test('provider list returns only a four-character BYOK suffix',async()=>{
   f.database.close();
 });
 
+function iconFixture(){
+  const f=fixture(),role=randomUUID();
+  const {database,tenantId,userId,at}=f;
+  database.prepare("INSERT INTO roles(id,tenant_id,key,name,is_system,created_at) VALUES(?,?,'owner','Owner',1,?)").run(role,tenantId,at);
+  database.prepare("INSERT OR IGNORE INTO permissions(key,description) VALUES('admin.settings','Settings')").run();
+  database.prepare("INSERT INTO role_permissions(role_id,permission_key) VALUES(?,'admin.settings')").run(role);
+  database.prepare('INSERT INTO user_roles(tenant_id,user_id,role_id,created_at) VALUES(?,?,?,?)').run(tenantId,userId,role,at);
+  const session=createSession(database,{tenantId,userId,sessionId:randomUUID(),role:'owner',authMethods:['password'],
+    authMethod:'password',mfa:true,sessionVersion:1,jwtSecret:randomUUID(),now:at});
+  const upload=(bytes:Uint8Array,name:string,type:string,duringRead?:()=>void)=>{
+    const request=f.request({file:{name,type,arrayBuffer:async()=>{
+      duringRead?.();
+      return bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);
+    }}});
+    const tenant=request.tenant!;
+    return f.adapter.execute('admin.settings.icon',{...request,tenant:{...tenant,principal:{...tenant.principal,sessionId:session.id}}});
+  };
+  return {...f,upload,session};
+}
+
+test('brand icon changes require a live session and settings permission after reading the file',async t=>{
+  const f=iconFixture(),png=Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex');
+  t.after(()=>f.database.close());
+  const demoted=await f.upload(png,'icon.png','image/png',()=>f.database.exec("DELETE FROM role_permissions WHERE permission_key='admin.settings'"));
+  assert.equal(demoted.status,403);
+  const revoked=await f.upload(png,'icon.png','image/png',()=>revokeSession(f.database,f.tenantId,f.session.id,'logout',f.at));
+  assert.equal(revoked.status,401);
+  assert.equal(f.database.prepare('SELECT brand_icon_file_id FROM tenant_settings').pluck().get(),null);
+  assert.deepEqual(f.events,[]);
+  const directory=join(config.uploadDir,f.tenantId,'branding');
+  assert.deepEqual(existsSync(directory)?readdirSync(directory):[],[]);
+});
+
 test('brand icon upload trusts image bytes, refuses SVG and ZIP, and enforces 512 KB',async()=>{
-  const f=fixture(),png=Buffer.alloc(24);Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex').copy(png);
-  const upload=(bytes:Uint8Array,name:string,type:string)=>f.adapter.execute('admin.settings.icon',f.request({file:{name,type,arrayBuffer:async()=>bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength)}}));
+  const f=iconFixture(),{upload}=f,png=Buffer.alloc(24);Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex').copy(png);
   const accepted=await upload(png,'renamed.svg','image/svg+xml');assert.equal(accepted.status,201);assert.equal((accepted.body as {mimeType:string}).mimeType,'image/png');
   assert.ok(existsSync(join(config.uploadDir,f.tenantId,'branding',(accepted.body as {sha256:string}).sha256)));
   assert.deepEqual(f.events,['admin.tenant_setting_changed']);

@@ -17,7 +17,7 @@ import type { RequestPrincipal, Role, TenantId } from '../../shared/types.js';
 const AT = 1_700_000_000_000;
 const jwtSecret = 'j'.repeat(32);
 
-function fixture(failAudit = false) {
+function fixture(failAudit = false, send?: () => Promise<void>) {
   const database = new Database(':memory:');
   database.pragma('foreign_keys = ON');
   runMigrations(database);
@@ -59,6 +59,7 @@ function fixture(failAudit = false) {
     nudges: prepareNudgeStatements(database),
     directory: createDirectoryReader(database, () => AT),
     audit,
+    ...(send ? { mailer: { send } } : {}),
     now: () => AT,
     appOrigin: 'https://app.test',
     idempotencyHmacKey: Buffer.alloc(32, 1),
@@ -105,15 +106,50 @@ const withMatch = (request: RouteRequest, version: number): RouteRequest => {
   return { ...request, headers };
 };
 
+function reviewer(f:ReturnType<typeof fixture>,id:string,decision:'approve'|'reject'){
+  const request=f.request({decision},{id});
+  const session=f.openSession(f.userId);
+  f.database.exec("INSERT OR IGNORE INTO permissions(key,description) VALUES('admin.users','Users')");
+  f.database.prepare(`INSERT OR IGNORE INTO role_permissions(role_id,permission_key)
+    SELECT id,'admin.users' FROM roles WHERE key='owner' AND tenant_id=?`).run(f.tenantId);
+  return {...request,tenant:{...request.tenant!,principal:{...request.tenant!.principal,sessionId:session.id}}};
+}
+
+for(const revoke of [true,false]){
+  test(`invitation delivery ${revoke?'leaves the link inactive after reviewer revocation':'activates the link for a current reviewer'}`,async t=>{
+    const id=randomUUID(),previous=process.env.COMMUNITY_TENANT_SLUG;
+    let sent=0;
+    const f=fixture(false,async()=>{
+      sent++;
+      if(revoke)f.database.prepare("UPDATE sessions SET revoked_at=?,revoke_reason='logout' WHERE user_id=?").run(AT,f.userId);
+    });
+    t.after(()=>{
+      f.database.close();
+      if(previous===undefined)delete process.env.COMMUNITY_TENANT_SLUG;else process.env.COMMUNITY_TENANT_SLUG=previous;
+    });
+    process.env.COMMUNITY_TENANT_SLUG='acme';
+    f.database.prepare("INSERT INTO groups(id,tenant_id,name,is_system,created_at,updated_at) VALUES(?,?,'All',1,?,?)")
+      .run(randomUUID(),f.tenantId,AT,AT);
+    f.database.prepare(`INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest)
+      VALUES(?,?,'new@example.test','Applicant','en',?,?)`).run(id,f.tenantId,AT,randomUUID());
+    const result=await f.adapter.execute('admin.registrations.decide',reviewer(f,id,'approve'));
+    assert.equal(sent,1);
+    assert.equal(result.status,revoke?401:201);
+    assert.equal(f.database.prepare('SELECT sent_at FROM community_registrations WHERE id=?').pluck().get(id),revoke?null:AT);
+    assert.equal(f.count('SELECT COUNT(*) FROM credential_links'),1);
+    assert.equal(f.events.length,1);
+  });
+}
+
 test('registration rejection records the reviewer and application once without applicant data',async()=>{
   const f=fixture(),id=randomUUID(),previous=process.env.COMMUNITY_TENANT_SLUG;
   try{
     process.env.COMMUNITY_TENANT_SLUG=f.database.prepare('SELECT slug FROM tenants WHERE id=?').pluck().get(f.tenantId) as string;
     f.database.prepare('INSERT INTO community_registrations(id,tenant_id,email,display_name,locale,requested_at,network_digest) VALUES(?,?,?,?,?,?,?)')
       .run(id,f.tenantId,randomUUID(),randomUUID(),'en',AT,randomUUID());
-    const request=f.request({decision:'reject'},{id});
+    const request=reviewer(f,id,'reject');
     for(let i=0;i<2;i++)assert.equal((await f.adapter.execute('admin.registrations.decide',request)).status,204);
-    assert.equal((await f.adapter.execute('admin.registrations.decide',f.request({decision:'reject'},{id}))).status,409);
+    assert.equal((await f.adapter.execute('admin.registrations.decide',reviewer(f,id,'reject'))).status,409);
     assert.deepEqual(f.events.map(e=>e.action),['admin.registration_rejected']);
     const [event]=f.events;
     assert.deepEqual(event?.target,{type:'registration',id});

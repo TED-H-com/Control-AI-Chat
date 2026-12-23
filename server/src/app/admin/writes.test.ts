@@ -163,7 +163,7 @@ test('group-provider PUT fences stale writes and durably replays one accepted in
   };
   const principal:RequestPrincipal={userId:f.userId,tenantId:f.tenantId,membershipId:f.userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['model:write'])};
   const app=new Hono<{Variables:AppVariables}>();
-  app.use('*',async(c,next)=>{c.set('requestId','group-provider-contract');c.set('principal',principal);c.set('tenant',{principal,requestId:'group-provider-contract',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
+  app.use('*',async(c,next)=>{c.set('requestId','group-provider-contract');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'group-provider-contract',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
   mountDefinitions(app,f.adapter,route?[route]:[]);
   const put=(enabled:boolean,version:number|string|null,key:string=randomUUID())=>app.request(`/admin/groups/${groupId}/providers/${providerId}`,{method:'PUT',headers:{'Content-Type':'application/json','Idempotency-Key':key,...(version===null?{}:{'If-Match':`"${version}"`})},body:JSON.stringify({enabled})});
 
@@ -943,7 +943,7 @@ test('unsupported model provider PATCH rejects enabling but permits disabling an
     const route=routeDefinitions.find(definition=>definition.method==='PATCH'&&definition.path==='/admin/models/:id');assert.ok(route);
     const app=new Hono<{Variables:AppVariables}>();app.onError(handleRequestError);
     const base=f.request(null).tenant!;
-    app.use('*',async(c,next)=>{const principal={...base.principal,permissions:new Set<Permission>(['model:write'])};c.set('requestId','unsupported-model');c.set('tenant',{...base,principal,requestId:'unsupported-model'});await next()});
+    app.use('*',async(c,next)=>{const principal={...base.principal,permissions:new Set<Permission>(['model:write'])};c.set('requestId','unsupported-model');c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{...base,principal,requestId:'unsupported-model'});await next()});
     mountDefinitions(app,{execute:(operation,request)=>f.adapter.execute(operation,request)},[route]);
     const patch=(body:unknown)=>app.request(`/admin/models/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json','If-Match':`"${AT}"`,'Idempotency-Key':randomUUID()},body:JSON.stringify(body)});
     const refused=await patch({enabled:true});assert.equal(refused.status,422);
@@ -1264,6 +1264,8 @@ test('force logout revokes only target sessions and durably replays one audited 
     return id;
   };
   const memberSessions=[insertSession(f.tenantId,f.memberId,'a'),insertSession(f.tenantId,f.memberId,'b')];
+  const expired=insertSession(f.tenantId,f.memberId,'e');
+  f.database.prepare('UPDATE sessions SET created_at=?,expires_at=? WHERE id=?').run(AT-60_000,AT,expired);
   const ownerSession=insertSession(f.tenantId,f.userId,'c');
   f.database.prepare("INSERT INTO tenants(id,slug,name,status,created_at,updated_at) VALUES(?,'foreign','Foreign','active',?,?)").run(foreignTenant,AT,AT);
   f.database.prepare("INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,'foreign@example.test','Foreign','hash','active',?,?)").run(foreignUser,foreignTenant,AT,AT);
@@ -1275,6 +1277,7 @@ test('force logout revokes only target sessions and durably replays one audited 
   assert.deepEqual(f.database.prepare('SELECT revoked_at,revoke_reason FROM sessions WHERE id IN (?,?) ORDER BY id').all(...memberSessions),[
     {revoked_at:AT,revoke_reason:'admin_forced_logout'},{revoked_at:AT,revoke_reason:'admin_forced_logout'},
   ]);
+  assert.equal(f.database.prepare('SELECT revoked_at FROM sessions WHERE id=?').pluck().get(expired),null);
   assert.equal(f.database.prepare('SELECT revoked_at FROM sessions WHERE id=?').pluck().get(ownerSession),null);
   const audit=f.auditInputs.at(-1);
   assert.equal(audit?.action,'identity.sessions_revoked_all');
@@ -1908,7 +1911,7 @@ test('the policy PATCH route requires and forwards the real version precondition
   const id=String(rule.id),version=Number(rule.updated_at);
   const principal:RequestPrincipal={userId:f.userId,tenantId:f.tenantId,membershipId:f.userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['policy:write'])};
   const app=new Hono<{Variables:AppVariables}>();
-  app.use('*',async(c,next)=>{c.set('requestId','route-req');c.set('principal',principal);c.set('tenant',{principal,requestId:'route-req',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
+  app.use('*',async(c,next)=>{c.set('requestId','route-req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'route-req',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
   mountDefinitions(app,f.adapter,routeDefinitions.filter(definition=>definition.operation==='gate.rules.update'));
   const init=(ifMatch?:number):RequestInit=>({method:'PATCH',headers:{'Content-Type':'application/json','Idempotency-Key':randomUUID(),...(ifMatch===undefined?{}:{'If-Match':`"${ifMatch}"`})},body:'{"severity":"high"}'});
 
@@ -1983,7 +1986,7 @@ test('concurrent HTTP invitation retries create one ordinary user and one audit 
   const f=fixture();
   const principal:RequestPrincipal={userId:f.userId,tenantId:f.tenantId,membershipId:f.userId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['admin:users'])};
   const app=new Hono<{Variables:AppVariables}>();
-  app.use('*',async(c,next)=>{c.set('requestId','concurrent-invite');c.set('principal',principal);c.set('tenant',{principal,requestId:'concurrent-invite',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
+  app.use('*',async(c,next)=>{c.set('requestId','concurrent-invite');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'concurrent-invite',now:new Date(AT),db:forTenant({tenantId:f.tenantId})});await next()});
   mountDefinitions(app,f.adapter,routeDefinitions.filter(definition=>definition.operation==='admin.users.create'));
   const key='i'.repeat(128),payload={email:'parallel@acme.test',displayName:'Parallel Admin',role:'admin'};
   const post=(body=payload,idempotencyKey:string|null=key)=>app.request('/admin/users',{method:'POST',headers:{'Content-Type':'application/json',...(idempotencyKey===null?{}:{'Idempotency-Key':idempotencyKey})},body:JSON.stringify(body)});
@@ -2384,7 +2387,7 @@ test('budget PATCH refuses identity fields without changing the row or recording
   assert.ok(route);
   const app=new Hono<{Variables:AppVariables}>();app.onError(handleRequestError);
   const base=f.request(null).tenant!;
-  app.use('*',async(c,next)=>{const principal={...base.principal,permissions:new Set<Permission>(['budget:write'])};c.set('requestId','immutable-budget-field');c.set('tenant',{...base,principal,requestId:'immutable-budget-field'});await next()});
+  app.use('*',async(c,next)=>{const principal={...base.principal,permissions:new Set<Permission>(['budget:write'])};c.set('requestId','immutable-budget-field');c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{...base,principal,requestId:'immutable-budget-field'});await next()});
   mountDefinitions(app,{execute:(operation,request)=>f.adapter.execute(operation,request)},[route]);
   for(const [field,body] of [
     ['scope',{scope:'group'}],
