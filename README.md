@@ -197,8 +197,8 @@ secret store. Only the digest is stored. Revoke unused keys in Settings. Each us
 can hold up to 20 keys. The browser management endpoints use session authentication
 at `/api/v1/gateway/keys` with GET, POST and DELETE by ID.
 
-Suspending, deactivating or deprovisioning an account permanently revokes all its
-program keys. Enabling, disabling, resetting or re-enrolling MFA does the same.
+Suspending or deprovisioning an account permanently revokes all its program keys.
+Enrolling, replacing or removing an MFA authenticator does the same.
 Starting setup without completing verification leaves keys in place. Reactivating
 the account never restores revoked keys. Create replacements and update each
 program's secret store before resuming requests.
