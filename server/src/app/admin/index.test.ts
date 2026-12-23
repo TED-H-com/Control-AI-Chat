@@ -84,6 +84,17 @@ test('draft rule test uses the real keyword detector without publishing or audit
   assert.equal(f.events.length,0); f.database.close();
 });
 
+test('each draft rule is tested with its own terms',async()=>{
+  const f=fixture();
+  const starts=async(terms:string[],key:string)=>{
+    const request=f.request({sampleText:'alpha beta',rule:{detectorKind:'keyword',action:'block',config:{terms}}});request.headers.set('Idempotency-Key',key);
+    return ((await f.adapter.execute('gate.test',request)).body as {matches:{start:number}[]}).matches.map(match=>match.start);
+  };
+  assert.deepEqual(await starts(['alpha'],'draft-rule-alpha'),[0]);
+  assert.deepEqual(await starts(['beta'],'draft-rule-beta'),[6]);
+  f.database.close();
+});
+
 test('compliance summary resolves strongest enabled in-scope action, direction, coverage, and tallies',async()=>{
   const f=fixture(),enabledPolicy=randomUUID(),disabledPolicy=randomUUID(),groupId=randomUUID();
   f.database.prepare(`INSERT INTO groups(id,tenant_id,name,created_at,updated_at) VALUES(?,?,'Engineering',?,?)`).run(groupId,f.tenantId,f.at,f.at);

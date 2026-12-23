@@ -93,6 +93,8 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - With the `allowSeparators` keyword option, up to three separators between a letter and its
   combining mark no longer hide a term, and unpaired surrogates no longer shift the text that is
   rewritten. An unpaired surrogate in a term matches another one and no longer half of a character.
+- Testing a draft rule in the policy editor checks the draft's own terms. Drafts shared one
+  compiled entry, so the test of a second draft could report the matches of the first.
 - A conversation action that meets a stale version is retried once when the field it changes is
   unchanged, blob writes are serialized and skill links are checked.
 - The audit integrity check can verify a chain already marked broken, and audit maintenance
