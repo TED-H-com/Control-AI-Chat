@@ -199,8 +199,10 @@ Run `scripts/verify-install.sh https://<domain> <owner-email>` to collect gates 
 the Compose boundary, image identity, mode-600 environment, and restart checks without putting the
 password in a command argument. For release/installer qualification on a disposable host,
 `scripts/clean-install-e2e.sh` additionally proves a history-free clean install, safe retry
-rejection, and the documented backup/restore path. Neither script replaces the workload-specific
-capacity decision or production off-host backup ownership.
+rejection, and the documented backup/restore path. `scripts/test-image-umask.sh` builds and boots
+the app from tracked working files copied under `umask 077`. It checks database health, the release
+version, access to `/app` as `node`, the sign-in page and a public asset. These checks do not
+replace the workload-specific capacity decision or production off-host backup ownership.
 
 ## 9. Explicitly unsupported in v1.0.x
 
