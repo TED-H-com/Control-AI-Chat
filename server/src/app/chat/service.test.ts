@@ -12,7 +12,7 @@ import { DefaultGateEngine, StatelessGateVault, deterministicDetectors, resolveP
 import { defaultPolicy } from '../../lib/gate/default-policy.js';
 import type { ResolvedRule } from '../../lib/gate/types.js';
 import type { ChatProvider, ChatRequest, ModelCatalogEntry } from '../../lib/providers/types.js';
-import type {AppVariables,TenantContext} from '../../lib/http/index.js';
+import {handleRequestError,type AppVariables,type TenantContext} from '../../lib/http/index.js';
 import { forTenant } from '../../lib/db.js';
 import type { TenantId } from '../../shared/types.js';
 import type {ApiError,StreamEvent} from '../../shared/api.js';
@@ -88,7 +88,25 @@ test('only preflight-redacted text reaches the provider, including a retry',asyn
   database.prepare("INSERT INTO conversations(id,tenant_id,owner_user_id,title,status,created_at,updated_at) VALUES(?,?,?,'Owned conversation','active',?,?)").run(ownedConversationId,tenantId,userId,now,now);
   database.prepare("INSERT INTO messages(id,tenant_id,conversation_id,parent_message_id,author_user_id,role,status,sequence_no,created_at) VALUES(?,?,?,NULL,?,'user','complete',0,?)").run(ownedUserMessageId,tenantId,ownedConversationId,userId,now);
   database.prepare("INSERT INTO message_parts(id,tenant_id,message_id,ordinal,kind,text_content,metadata_json,created_at) VALUES(?,?,?,0,'text','owned','{}',?)").run(randomUUID(),tenantId,ownedUserMessageId,now);
-  const http=new Hono<{Variables:AppVariables}>();http.use('*',async(c,next)=>{c.set('requestId',tenant.requestId);c.set('principal',tenant.principal);c.set('tenant',tenant);await next();});http.route('/',createChatRoutes(app));
+  const revokedKey=randomUUID();
+  const http=new Hono<{Variables:AppVariables}>();
+  http.onError(handleRequestError);
+  http.use('*',async(c,next)=>{
+    c.set('requestId',tenant.requestId);
+    c.set('principal',tenant.principal);
+    c.set('reauthenticate',()=>database.inTransaction&&c.req.header('Idempotency-Key')===revokedKey?null:tenant.principal);
+    c.set('tenant',tenant);
+    await next();
+  });
+  http.route('/',createChatRoutes(app));
+  await t.test('a session lost at run creation returns 401 without claiming a retry key',async()=>{
+    const key=revokedKey;
+    const response=await http.request('/chat/runs',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},
+      body:JSON.stringify({content:original,modelId,clientRequestId:key})});
+    assert.equal(response.status,401);
+    assert.equal((await response.json() as ApiError).error.code,'UNAUTHENTICATED');
+    assert.equal(database.prepare('SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key=?').pluck().get(key),0);
+  });
   await t.test('the real chat service hides missing and cross-owner source records behind reason-less 404s',async()=>{
     const ownershipCases=[
       ['/chat/runs/regenerate',{messageId:randomUUID(),mode:'auto',clientRequestId:randomUUID()}],

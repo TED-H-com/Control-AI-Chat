@@ -19,7 +19,7 @@ const {createChatRoutes,governedPipelineError}=await import('./chat.js');
 const {mountDefinitions}=await import('./http.js');
 
 const permissions=new Set<Permission>(['model:read','project:read','project:write']);
-function tenantMiddleware(app:Hono<{Variables:AppVariables}>):void { app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId;const principal={tenantId,userId:'u',membershipId:'m',roles:['member'] as const,permissions,sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next();}); }
+function tenantMiddleware(app:Hono<{Variables:AppVariables}>):void { app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId;const principal={tenantId,userId:'u',membershipId:'m',roles:['member'] as const,permissions,sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next();}); }
 
 test('catalog registers every retained contract family and structurally passes tenant context',async()=>{const seen:string[]=[];const app=new Hono<{Variables:AppVariables}>();tenantMiddleware(app);mountDefinitions(app,{async execute(operation,request){seen.push(operation);assert.equal(request.tenant?.principal.userId,'u');return {body:[]};}},routeDefinitions);const response=await app.request('/models');assert.equal(response.status,200);assert.deepEqual(seen,['models.available']);for(const prefix of ['auth.','identity.','conversations.','projects.','skills.','files.','gate.','audit.','budgets.','admin.'])assert.ok(routeDefinitions.some(route=>route.operation.startsWith(prefix)),prefix);});
 
@@ -112,7 +112,7 @@ test('separation-of-duties routes reject administrators and admit compliance rev
     const route=routeDefinitions.find(definition=>definition.operation===entry.operation);assert.ok(route,entry.operation);
     for(const role of ['admin','compliance'] as const){
       let called=false;const app=new Hono<{Variables:AppVariables}>();
-      app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:[role],permissions:new Set(ROLE_PERMISSIONS[role]),sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});
+      app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:[role],permissions:new Set(ROLE_PERMISSIONS[role]),sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});
       mountDefinitions(app,{async execute(){called=true;return{status:204}}},[route]);
       const response=await app.request(entry.path,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':`${entry.operation}-${role}`,...(entry.ifMatch?{'If-Match':'"1"'}:{})},body:JSON.stringify(entry.body)});
       assert.equal(response.status,role==='admin'?403:204,`${entry.operation}:${role}`);assert.equal(called,role==='compliance',`${entry.operation}:${role}`);
@@ -125,7 +125,7 @@ test('legal-hold writes admit owners and compliance reviewers only, while admini
     const route=routeDefinitions.find(definition=>definition.operation===operation);assert.ok(route);
     for(const role of ['owner','compliance','admin','member'] as const){
       let called=false;const app=new Hono<{Variables:AppVariables}>();
-      app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:[role],permissions:new Set(ROLE_PERMISSIONS[role]),sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});
+      app.use('*',async(c,next)=>{const tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:[role],permissions:new Set(ROLE_PERMISSIONS[role]),sessionId:'s'};c.set('requestId','req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});
       mountDefinitions(app,{async execute(){called=true;return{status:204}}},[route]);
       const path=operation.endsWith('release')?'/admin/legal-holds/hold-id/release':'/admin/legal-holds';
       const response=await app.request(path,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':`${operation}-${role}`},body:JSON.stringify({reason:'Matter'})});
@@ -134,14 +134,14 @@ test('legal-hold writes admit owners and compliance reviewers only, while admini
   }
   const list=routeDefinitions.find(definition=>definition.operation==='admin.legalHolds.list');assert.ok(list);
   let called=false;const app=new Hono<{Variables:AppVariables}>();const tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:['admin'] as const,permissions:new Set(ROLE_PERMISSIONS.admin),sessionId:'s'};
-  app.use('*',async(c,next)=>{c.set('requestId','req');c.set('principal',principal);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});mountDefinitions(app,{async execute(){called=true;return{body:{items:[]}}}},[list]);
+  app.use('*',async(c,next)=>{c.set('requestId','req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});mountDefinitions(app,{async execute(){called=true;return{body:{items:[]}}}},[list]);
   assert.equal((await app.request('/admin/legal-holds')).status,200);assert.equal(called,true);
 });
 
 test('retention reads admit compliance reviewers and reject members',async()=>{
   const routes=['admin.retention.list','admin.legalHolds.list','admin.legalHolds.users'].map(operation=>{const route=routeDefinitions.find(definition=>definition.operation===operation);assert.ok(route,operation);return route});
   for(const role of ['compliance','member'] as const){let calls=0;const app=new Hono<{Variables:AppVariables}>(),tenantId='00000000-0000-4000-8000-000000000001' as TenantId,principal={tenantId,userId:'u',membershipId:'m',roles:[role],permissions:new Set(ROLE_PERMISSIONS[role]),sessionId:'s'};
-    app.use('*',async(c,next)=>{c.set('requestId','req');c.set('principal',principal);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});mountDefinitions(app,{async execute(){calls++;return{body:{items:[],nextCursor:null}}}},routes);
+    app.use('*',async(c,next)=>{c.set('requestId','req');c.set('principal',principal);c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal,requestId:'req',now:new Date(),db:{tenantId,get:()=>undefined,all:()=>[],run:()=>({changes:0,lastInsertRowid:0})}});await next()});mountDefinitions(app,{async execute(){calls++;return{body:{items:[],nextCursor:null}}}},routes);
     for(const path of ['/admin/retention','/admin/legal-holds','/admin/legal-hold-users'])assert.equal((await app.request(path)).status,role==='compliance'?200:403,`${role}:${path}`);
     assert.equal(calls,role==='compliance'?3:0);
   }

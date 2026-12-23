@@ -361,6 +361,13 @@ scripts/verify-install.sh https://<app-domain> <owner-email>
 
 Database migrations run at application boot. Applied migrations are checksum-verified, so edited or corrupted migration history stops startup instead of silently changing the schema.
 
+### Upgrading from 1.0.2
+
+Rebuild the image and restart the app with the commands above. Version 1.0.3 requires no
+database migration and no configuration change. Sign-in, account changes and privileged writes
+now check the session and the account again when they save, so a request whose session ends while
+it is being sent is refused with `401` instead of completing.
+
 ### Upgrading from 1.0.1
 
 Rebuild the image and restart the app with the commands above. Version 1.0.2 requires no

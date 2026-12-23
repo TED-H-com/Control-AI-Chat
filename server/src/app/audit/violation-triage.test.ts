@@ -352,7 +352,7 @@ test('HTTP retries replay the original mutation while conflicting and oversized 
   const f=fixture(),app=new Hono<{Variables:AppVariables}>(),tenant=f.request(f.violation,null).tenant!;
   app.use('*',async(c,next)=>{
     c.set('requestId','http-triage-request');c.set('verifiedClientIp','203.0.113.9');c.set('principal',tenant.principal);
-    c.set('tenant',{...tenant,requestId:'http-triage-request',db:forTenant({tenantId:primary})});await next();
+    c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{...tenant,requestId:'http-triage-request',db:forTenant({tenantId:primary})});await next();
   });
   mountDefinitions(app,{execute:(operation,request)=>f.adapter.execute(operation,request)},routeDefinitions.filter(route=>route.path.startsWith('/admin/violations')));
   const post=(id:string,note:string,key?:string)=>app.request(`/admin/violations/${id}/notes`,{method:'POST',headers:{

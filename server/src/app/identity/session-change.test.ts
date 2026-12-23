@@ -4,6 +4,7 @@ import test from 'node:test';
 import Database from 'better-sqlite3';
 import { forTenant } from '../../lib/db.js';
 import { encryptSecret, generateTotpSecret, totp } from '../../lib/identity/mfa.js';
+import { issueCredentialLinkInTransaction } from '../../lib/identity/credential-links.js';
 import { hashPassword } from '../../lib/identity/password.js';
 import { authorizeAccess, createSession } from '../../lib/identity/sessions.js';
 import { runMigrations } from '../../lib/migrations/index.js';
@@ -21,6 +22,7 @@ async function fixture(mfa = false, failAuditAction: string | null = null) {
   db.pragma('foreign_keys = ON');
   runMigrations(db);
   const now = Date.now();
+  let time = now;
   const tenantId = randomUUID() as TenantId;
   const userId = randomUUID();
   const roleId = randomUUID();
@@ -59,7 +61,7 @@ async function fixture(mfa = false, failAuditAction: string | null = null) {
     appOrigin: 'https://app.test',
     encryptionKey,
     recoveryPepper: 'pepper',
-    now: () => now,
+    now: () => time,
     audit: {
       append(input) {
         if (failAuditAction && input.action === failAuditAction) throw new Error('audit unavailable');
@@ -101,9 +103,11 @@ async function fixture(mfa = false, failAuditAction: string | null = null) {
     rawBody: null,
   });
   const enableMfa = () => {
-    const sealed = encryptSecret(generateTotpSecret(), encryptionKey);
+    const secret = generateTotpSecret();
+    const sealed = encryptSecret(secret, encryptionKey);
     db.prepare('UPDATE users SET totp_secret_ciphertext=?,totp_enabled_at=? WHERE tenant_id=? AND id=?')
       .run(`${sealed.keyId}:${sealed.ciphertext}`, now, tenantId, userId);
+    return secret;
   };
   const sessions = () => db.prepare('SELECT id,revoked_at,revoke_reason FROM sessions WHERE tenant_id=? AND user_id=? ORDER BY id').all(tenantId, userId);
 
@@ -112,7 +116,18 @@ async function fixture(mfa = false, failAuditAction: string | null = null) {
     for(const grant of ['first','second'])db.prepare('INSERT INTO gateway_keys VALUES(?,?,?,?,?,?)').run(randomUUID(),tenantId,userId,grant,randomUUID(),now);
     return keys();
   };
-  return { db, now, tenantId, userId, a, b, priorRevoked, identity, events, privateRequest, publicRequest, refreshRequest, enableMfa, sessions, keys, issueKeys };
+  const advance = (ms: number) => { time += ms; };
+  const login = () => identity.execute('auth.login', publicRequest({ email: 'user-a@example.test', password: currentPassword }));
+  const change = () => identity.execute('auth.passwordChange', privateRequest({ currentPassword, newPassword }));
+  const reset = () => {
+    const { token } = db.transaction(() => issueCredentialLinkInTransaction(db, {
+      tenantId, userId, purpose: 'reset', issuedByUserId: userId, lifetimeMs: 60_000, appOrigin: 'https://app.test', now,
+    })).immediate();
+    return identity.execute('auth.passwordReset', publicRequest({ token, password: newPassword }));
+  };
+  const expire = (id: string, at = now) => db.prepare('UPDATE sessions SET created_at=?,expires_at=? WHERE id=?').run(now - 1000, at, id);
+  const revoke = () => db.prepare("UPDATE sessions SET revoked_at=?,revoke_reason='logout' WHERE id=?").run(now, a.id);
+  return { advance, login, change, reset, revoke, expire, db, now, tenantId, userId, a, b, priorRevoked, identity, events, privateRequest, publicRequest, refreshRequest, enableMfa, sessions, keys, issueKeys };
 }
 
 for (const item of [
@@ -247,4 +262,133 @@ test('a second password change verified against the same current password is ref
   } finally {
     f.db.close();
   }
+});
+
+test('a password replaced during verification cannot issue a session or MFA challenge', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  const before = f.sessions();
+  const original = f.db.prepare('SELECT password_hash FROM users').pluck().get();
+  const hash = await hashPassword(newPassword);
+  for (const mfa of [false, true]) {
+    if (mfa) f.enableMfa();
+    const pending = f.login();
+    f.db.prepare('UPDATE users SET password_hash=?').run(hash);
+    await assert.rejects(pending, { code: 'INVALID_CREDENTIALS' });
+    assert.deepEqual(f.sessions(), before);
+    assert.equal(f.db.prepare('SELECT COUNT(*) FROM mfa_login_challenges').pluck().get(), 0);
+    f.db.prepare('UPDATE users SET password_hash=?').run(original);
+  }
+  assert.deepEqual(f.events, []);
+});
+
+test('sign-in applies MFA enabled while the password is being verified', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  const before = f.sessions(), pending = f.login();
+  const secret = f.enableMfa();
+  const result = await pending;
+  const challenge = result?.body as { mfaRequired: boolean; mfaTicket: string };
+  assert.equal(challenge.mfaRequired, true);
+  assert.ok(!result?.headers?.['Set-Cookie']);
+  f.db.exec("UPDATE tenants SET status='suspended'");
+  await assert.rejects(f.identity.execute('auth.login', f.publicRequest({
+    mfaTicket: challenge.mfaTicket, code: totp(secret, f.now),
+  })), { code: 'MFA_INVALID' });
+  assert.deepEqual(f.sessions(), before);
+});
+
+test('a failed sign-in audit rolls back the session and last login time', async t => {
+  const f = await fixture(false, 'auth.login_succeeded');
+  t.after(() => f.db.close());
+  const before = f.sessions();
+  await assert.rejects(f.login(), /audit unavailable/u);
+  assert.deepEqual(f.sessions(), before);
+  assert.equal(f.db.prepare('SELECT last_login_at FROM users').pluck().get(), null);
+});
+
+test('revoking the initiating session during password verification stops the change', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  const stored = f.db.prepare('SELECT password_hash FROM users').pluck().get();
+  const pending = f.change();
+  f.revoke();
+  const before = f.sessions();
+  await assert.rejects(pending, { code: 'UNAUTHENTICATED' });
+  assert.ok(f.db.prepare('SELECT password_hash FROM users').pluck().get() === stored);
+  assert.deepEqual(f.sessions(), before);
+  assert.deepEqual(f.events, []);
+});
+
+for (const operation of ['identity.mfaSetup', 'identity.mfaVerify', 'identity.mfaDelete', 'identity.revokeOthers']) {
+  test(`${operation} requires a live session and an active user and tenant`, async t => {
+    const f = await fixture(true);
+    t.after(() => f.db.close());
+    if (operation === 'identity.mfaDelete') f.enableMfa();
+    const setup = operation === 'identity.mfaVerify' && await f.identity.execute('identity.mfaSetup', f.privateRequest({}));
+    const body = setup ? { code: totp((setup.body as { secret: string }).secret, f.now) } : {};
+    const count = () => f.db.prepare('SELECT COUNT(*) FROM mfa_enrollments').pluck().get();
+    const initial = count();
+    const refuse = async () => {
+      const before = f.sessions();
+      await assert.rejects(f.identity.execute(operation, f.privateRequest(body)), { code: 'UNAUTHENTICATED' });
+      assert.equal(count(), initial);
+      assert.deepEqual(f.sessions(), before);
+      assert.deepEqual(f.events, []);
+    };
+    f.db.exec("UPDATE users SET status='suspended'");
+    await refuse();
+    f.db.exec("UPDATE users SET status='active'; UPDATE tenants SET status='suspended'");
+    await refuse();
+    f.db.exec("UPDATE tenants SET status='active'");
+    f.revoke();
+    await refuse();
+  });
+}
+
+for (const action of ['change', 'reset'] as const) {
+  test(`password ${action} invalidates outstanding MFA sign-in challenges`, async t => {
+    const f = await fixture();
+    t.after(() => f.db.close());
+    const secret = f.enableMfa();
+    const { mfaTicket } = (await f.login())?.body as { mfaTicket: string };
+    assert.ok(mfaTicket);
+    await f[action]();
+    const before = f.sessions();
+    await assert.rejects(f.identity.execute('auth.login', f.publicRequest({ mfaTicket, code: totp(secret, f.now) })),
+      { code: 'MFA_INVALID' });
+    assert.equal(f.db.prepare('SELECT COUNT(*) FROM mfa_login_challenges').pluck().get(), 0);
+    assert.deepEqual(f.sessions(), before);
+  });
+}
+
+test('signing out other sessions rolls back all revocations if auditing fails', async t => {
+  const f = await fixture(false, 'auth.sessions_revoked');
+  t.after(() => f.db.close());
+  const before = f.sessions();
+  await assert.rejects(f.identity.execute('identity.revokeOthers', f.privateRequest({})), /audit unavailable/u);
+  assert.deepEqual(f.sessions(), before);
+});
+
+test('password change uses the commit time to revoke and count other live sessions', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  f.db.prepare('UPDATE sessions SET revoked_at=NULL,revoke_reason=NULL WHERE id=?').run(f.priorRevoked.id);
+  f.expire(f.priorRevoked.id, f.now + 500);
+  const pending = f.change();
+  f.advance(500);
+  assert.deepEqual((await pending)?.body, { changed: true, sessionsRevoked: 1 });
+  const revokedAt = f.db.prepare('SELECT revoked_at FROM sessions WHERE id=?').pluck();
+  assert.equal(revokedAt.get(f.b.id), f.now + 500);
+  assert.equal(revokedAt.get(f.priorRevoked.id), null);
+});
+
+test('sign-out and password reset leave expired sessions out of revocation counts', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  f.expire(f.b.id);
+  assert.deepEqual((await f.identity.execute('identity.revokeOthers', f.privateRequest({})))?.body, { revoked: 0 });
+  await f.reset();
+  assert.deepEqual(f.events.map(event => event.metadata), [{ count: 0 }, { purpose: 'reset', sessionsRevoked: 1 }]);
+  assert.equal(f.db.prepare('SELECT revoked_at FROM sessions WHERE id=?').pluck().get(f.b.id), null);
 });

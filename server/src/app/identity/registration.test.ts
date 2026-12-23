@@ -52,3 +52,35 @@ test('registration stays closed by default and limits duplicate submissions with
     if(previous===undefined)delete process.env.COMMUNITY_TENANT_SLUG;else process.env.COMMUNITY_TENANT_SLUG=previous;
   }
 });
+
+test('registration returns the same retryable failure and charges every attempt when auditing is unavailable',async t=>{
+  const db=new Database(':memory:');db.pragma('foreign_keys=ON');runMigrations(db);
+  const id=randomUUID(),user=randomUUID(),now=Date.now(),previous=process.env.COMMUNITY_TENANT_SLUG;
+  t.after(()=>{
+    db.close();
+    if(previous===undefined)delete process.env.COMMUNITY_TENANT_SLUG;else process.env.COMMUNITY_TENANT_SLUG=previous;
+  });
+  process.env.COMMUNITY_TENANT_SLUG='team';
+  db.prepare("INSERT INTO tenants(id,name,slug,status,created_at,updated_at) VALUES(?,'Team','team','active',?,?)").run(id,now,now);
+  db.prepare("INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,'known@example.test','A',?,'active',?,?)")
+    .run(user,id,randomUUID(),now,now);
+  const audit=createIdentityAuditAdapter(createAuditService({database:db,ipHmacKey:Buffer.alloc(32),transcriptKey:()=>Buffer.alloc(32),
+    retentionPolicy:createTenantRetentionPolicy(db),now:()=>now}));
+  const identity=createIdentityService({database:db,appOrigin:'https://app.example.org',jwtSecret:randomUUID(),
+    encryptionKey:{id:'one',key:Buffer.alloc(32)},recoveryPepper:randomUUID(),audit,now:()=>now});
+  const apply=(email:string)=>identity.execute('auth.communityApply',{
+    headers:new Headers(),params:{},query:{},rawBody:null,tenant:null,requestId:'reg',body:{email,displayName:'Applicant'}
+  });
+  await apply('rejected@example.test');
+  db.prepare("UPDATE community_registrations SET decision='reject',reviewer_id=?,reviewed_at=?").run(user,now);
+  await apply('pending@example.test');
+  db.exec("UPDATE audit_chain_heads SET status='broken'");
+  for(const address of ['known','pending','rejected','new']){
+    const result=await apply(address+'@example.test');
+    assert.equal(result?.status,503);
+    assert.deepEqual(result?.body,{error:{code:'SERVICE_UNAVAILABLE',message:'Registration is unavailable',requestId:'reg',retryable:true}});
+  }
+  assert.equal(db.prepare('SELECT attempts FROM registration_limits').pluck().get(),6);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM community_registrations').pluck().get(),2);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM audit_events WHERE action='identity.registration_submitted'").pluck().get(),2);
+});

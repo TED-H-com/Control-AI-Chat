@@ -12,7 +12,7 @@ export class DraftError extends Error {
 }
 
 export interface DraftResult {name:string;description:string;systemPrompt:string}
-export interface DraftInput {url:string;modelCatalogId:string;subject:GateSubject;requestId:string}
+export interface DraftInput {reauthorize?:(()=>void)|undefined;url:string;modelCatalogId:string;subject:GateSubject;requestId:string}
 export interface DraftDependencies {
   fetchText(url:string):Promise<{finalUrl:string;contentType:string;text:string}>;
   gate:Pick<GateEngine,'evaluate'>;
@@ -57,6 +57,7 @@ export async function draftAssistantFromUrl(deps:DraftDependencies,input:DraftIn
   const subject={...input.subject,groupIds};
   const page=await deps.fetchText(input.url);if(!page.text.trim())throw new DraftError('EMPTY_SOURCE');
 
+  input.reauthorize?.();
   const resolved=deps.tenantProviders.resolve(input.subject.tenantId,model.provider_key)??{provider:deps.providers.get(model.provider_key),credentialSource:'platform' as const};
   const signal=new AbortController().signal;
   const request:ChatRequest={context:{requestId:input.requestId,streamId:input.requestId,tenantId:input.subject.tenantId,userId:input.subject.userId,groupIds:[],conversationId:'',sourceMessageId:'',locale:'en'},provider:model.provider_key,protocol:protocol(model.provider_key),model:model.model_key,messages:[{role:'system',content:[{type:'text',text:GENERATOR_INSTRUCTION}]},{role:'user',content:[{type:'text',text:`<source>\n${page.text}\n</source>`}]}],tools:[],toolChoice:'none',reasoningEffort:'none',maxOutputTokens:800,stop:[],metadata:{purpose:'assistant_draft'},signal};
@@ -65,6 +66,7 @@ export async function draftAssistantFromUrl(deps:DraftDependencies,input:DraftIn
   // The public scraped page is not tenant outbound data, so inbound-gating it would damage useful
   // source material. The generated output is always outbound-gated below before it can be returned.
   const acc=await accumulate(resolved.provider.stream(request),request),draft=generatedFields(acc.text);
+  input.reauthorize?.();
   if(!draft.systemPrompt.trim())throw new DraftError('EMPTY_GENERATION');
 
   const rows=deps.db.prepare<[string,string,string,string,string],PolicyRow>(`SELECT r.id,r.updated_at revision,p.name,CASE d.kind WHEN 'classification' THEN 'classification_tag' WHEN 'injection' THEN 'prompt_injection' WHEN 'semantic' THEN 'semantic_policy' WHEN 'institution' THEN 'institution_name' WHEN 'regex' THEN 'keyword' ELSE d.kind END detector_kind,r.action,CASE r.direction WHEN 'inbound' THEN 'postflight' ELSE 'preflight' END pass_mask,r.priority,CASE r.scope_type WHEN 'tenant' THEN 'org' ELSE r.scope_type END scope_type,COALESCE(r.scope_id,r.tenant_id) scope_id,r.config_json,'closed' failure_mode FROM policy_rules r JOIN policies p ON p.tenant_id=r.tenant_id AND p.id=r.policy_id AND p.enabled=1 AND p.deleted_at IS NULL JOIN detector_definitions d ON d.id=r.detector_id AND d.enabled=1 AND (d.tenant_id=r.tenant_id OR d.tenant_id IS NULL) WHERE r.tenant_id=? AND r.enabled=1 AND (r.scope_type='tenant' OR (r.scope_type='user' AND r.scope_id=?) OR (r.scope_type='group' AND r.scope_id IN (SELECT value FROM json_each(?))) OR (r.scope_type='model' AND r.scope_id=?)) AND r.direction=? ORDER BY r.priority DESC,r.id`).all(subject.tenantId,subject.userId,JSON.stringify(subject.groupIds),input.modelCatalogId,'outbound');

@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { IdentityError } from '../../lib/identity/types.js';
 import type { AuditService, AuditTransaction } from '../../lib/audit/index.js';
 import { GATE_ACTION_RANK } from '../../lib/gate/action.js';
 import { assertProviderTransportAuthorized, resolvePolicy, type GateEngine, type GateContext, type GateVerdict, type ResolvedPolicySnapshot } from '../../lib/gate/index.js';
@@ -354,12 +355,16 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const branchAt=mode==='create'?null:source!.sequence_no;
     const history:ChatMessage[]=[...(tenant.gatewayHistory??[]),...tdb.all(this.#q.history,conversationId,tenant.principal.userId,branchAt,branchAt??0).map(row=>({role:row.role,content:[{type:'text' as const,text:row.text_content??''}]})),{role:'user',content:[{type:'text',text:content}]}];
     try{this.#database.transaction(()=>{
+      tenant.reauthorize?.();
       this.#q.insertIdempotency.run(idempotencyId,tenant.principal.tenantId,tenant.principal.userId,idempotency.method,idempotency.path,idempotency.key,requestDigest,runId,conversationId,userId,assistantMessageId,now,now);
       if(routeDecisionId)this.#q.insertRoutingDecision.run(routeDecisionId,tenant.principal.tenantId,`chat:${idempotencyId}`,runId,tenant.principal.userId,routingMode,assistantRow?null:preferredProvider??null,requestedModel??null,routingEffort,
         routeSelection?.selected.tenantModelId??null,routeSelection?.selected.platformModelVersionId??null,routeSelection?.selected.provider??null,routeSelection?.reasoningEffort??null,
         routeSelection?.baseline.platformModelVersionId??null,routeSelection?.baselineCostMicrousd??null,
         routeSelection?.selected.credentialSource??null,JSON.stringify(routeSelection?.reasons??[`mode:${routingMode}`,'vendor:any','processing:any']),now,now);
-    }).immediate();}catch(error){const claimed=tdb.get(this.#q.idempotency,tenant.principal.userId,idempotency.method,idempotency.path,idempotency.key);if(!claimed||claimed.request_sha256!==requestDigest)throw new Error('IDEMPOTENCY_KEY_REUSED');if(claimed.response_json){const saved=JSON.parse(claimed.response_json) as {run:ChatRun;assistant:Message};return{run:saved.run,assistant:saved.assistant,providerRequest:{runId:saved.run.id},outboundText:'',replay:true};}const state=claimed.run_id?this.#runs.get(claimed.run_id):undefined;if(state)return{run:state.run,assistant:state.assistant,providerRequest:{runId:state.run.id},outboundText:state.outboundText,replay:true};throw error;}
+    }).immediate();}catch(error){
+      if(error instanceof IdentityError)throw error;
+      const claimed=tdb.get(this.#q.idempotency,tenant.principal.userId,idempotency.method,idempotency.path,idempotency.key);if(!claimed||claimed.request_sha256!==requestDigest)throw new Error('IDEMPOTENCY_KEY_REUSED');if(claimed.response_json){const saved=JSON.parse(claimed.response_json) as {run:ChatRun;assistant:Message};return{run:saved.run,assistant:saved.assistant,providerRequest:{runId:saved.run.id},outboundText:'',replay:true};}const state=claimed.run_id?this.#runs.get(claimed.run_id):undefined;if(state)return{run:state.run,assistant:state.assistant,providerRequest:{runId:state.run.id},outboundText:state.outboundText,replay:true};throw error;
+    }
     const routedCredential=routeSelection?.selected.credentialSource??multiPlan?.executions[0]?.candidate.credentialSource;
     if(!routedCredential)throw Object.assign(new Error('The governed route has no credential source'),{code:'MODEL_NOT_ALLOWED',reason:routeUnavailableReason});
     const state:RunState={tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,run,assistant,model,messages:history,providerMessages:null,outboundText:content,attachments,projectId,attachmentContextTruncated:false,reasoningEffort,idempotencyId,preflight:null,preflightDirection:'outbound',postflight:null,reservation:null,usage:null,providerRequestId:null,finishReason:null,postflightText:'',cancelled:false,pendingPersistence:null,newConversation,parentMessageId:parent,sequenceNo:seq,editedFromMessageId:mode==='edit-resend'?source!.id:null,confirmedWarnings:{},submittedAction:mode==='regenerate'?'chat.message_regenerated':mode==='edit-resend'?'chat.message_edited_resubmitted':'chat.message_submitted',submitted:false,routingMode,routingEffort,routingPreferredProvider:assistantRow?null:preferredProvider??null,routingPreferredModelId:requestedModel??null,routingTaskText,routingEstimatedOutputTokens:estimatedOutput,routeDecisionId,routeSelection,multiPlan,multiWorkflowId,providerCostMicrousd:null,customerChargeMicrousd:null,baselineCostMicrousd:routeSelection?.baselineCostMicrousd??null,savingsMicrousd:null,credentialSource:routedCredential};

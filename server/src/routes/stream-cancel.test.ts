@@ -9,7 +9,7 @@ for(const mode of ['replay','events','send']){
   test('cancelling '+mode+' body releases the producer and preserves terminal cleanup',async()=>{
     const app=new Hono<RouteEnv>();
     const tenant={principal:{permissions:new Set(['chat:use'])}} as unknown as TenantContext;
-    app.use('*',async(c,next)=>{c.set('tenant',tenant);await next()});
+    app.use('*',async(c,next)=>{c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',tenant);await next()});
     let signal:AbortSignal|undefined;
     let started!:()=>void;
     const ready=new Promise<void>(resolve=>{started=resolve});

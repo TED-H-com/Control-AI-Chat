@@ -13,7 +13,10 @@ export function apiV1Authentication(options:ApiAuthenticationOptions):Middleware
   return async(c,next)=>{
     if(c.req.header('Authorization'))
       return c.json({error:{code:'UNAUTHENTICATED',message:'Browser bearer authentication is not accepted',requestId:c.get('requestId'),retryable:false}},401);
-    const principal=options.resolvePrincipal(c.req.header('Cookie'));
+    const cookie=c.req.header('Cookie');
+    const reauthenticate=()=>options.resolvePrincipal(cookie);
+    c.set('reauthenticate',reauthenticate);
+    const principal=reauthenticate();
     if(principal){
       c.set('principal',principal);
       c.set('tenant',{principal,db:options.tenantDatabase(principal.tenantId),requestId:c.get('requestId'),now:new Date()});

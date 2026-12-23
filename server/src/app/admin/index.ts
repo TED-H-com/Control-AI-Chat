@@ -1,3 +1,4 @@
+import { sessionPrincipal } from '../../lib/identity/principal.js';
 import { normalizeBounded } from '../../lib/unicode.js';
 import { config } from '../../config.js';
 import {auditKeyRevocation,revokeUserGatewayKeys} from '../../lib/gateway-keys.js';
@@ -91,7 +92,7 @@ export function prepareAdminStatements(database: Database.Database): AdminStatem
     updateUser:p(`UPDATE users SET display_name=COALESCE(?,display_name),status=COALESCE(?,status),locale=COALESCE(?,locale),updated_at=? WHERE tenant_id=? AND id=? AND updated_at=? AND deleted_at IS NULL RETURNING id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at`),
     deleteUser:p(`UPDATE users SET status='deprovisioned',deleted_at=?,updated_at=? WHERE tenant_id=? AND id=? AND updated_at=? AND deleted_at IS NULL`),
     cancelUserCredentialLinks:p(`UPDATE credential_links SET superseded_at=? WHERE tenant_id=? AND user_id=? AND consumed_at IS NULL AND superseded_at IS NULL`),
-    forceLogoutUserSessions:p(`UPDATE sessions SET revoked_at=?,revoke_reason=? WHERE tenant_id=? AND user_id=? AND revoked_at IS NULL`),
+    forceLogoutUserSessions:p(`UPDATE sessions SET revoked_at=?,revoke_reason=? WHERE tenant_id=? AND user_id=? AND revoked_at IS NULL AND expires_at>?`),
     listUserRoles:p(`SELECT r.key FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.tenant_id=? AND ur.user_id=? ORDER BY r.key`),
     listUserGroups:p(`SELECT g.id,g.name FROM group_members gm JOIN groups g ON g.id=gm.group_id WHERE gm.tenant_id=? AND gm.user_id=? AND g.deleted_at IS NULL ORDER BY g.name`),
     roleId:p(`SELECT id FROM roles WHERE (tenant_id=? OR tenant_id IS NULL) AND key=? ORDER BY tenant_id DESC LIMIT 1`),
@@ -327,6 +328,14 @@ function setProviderGroupAccess(request:RouteRequest,input:Body,at:number,statem
 export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(operation:string,request:RouteRequest):Promise<RouteResult>} {
   const now=deps.now??Date.now,brandBlobs=createDiskBlobStore(deps.uploadDir??config.uploadDir);
   const permit=(request:RouteRequest,p:GovernancePermission) => {try{assertGovernancePermission(roles(request),p)}catch{throw new AdminError(403,`Missing permission: ${p}`,undefined,'missing_permission')}};
+  function currentAdmin(request:RouteRequest,at:number,permission:'admin:users'|'admin:settings',action:GovernancePermission){
+    const tenant=request.tenant!,principal=sessionPrincipal(deps.database,tenant.principal,at);
+    if(!principal)throw new AdminError(401,'Authentication required','UNAUTHENTICATED');
+    if(!principal.permissions.has(permission))throw new AdminError(403,'Insufficient permission');
+    const current={...request,tenant:{...tenant,principal}};
+    permit(current,action);
+    return current;
+  }
   const invitationIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,responseEncryptionKey:deps.invitationResponseEncryptionKey,namespace:'admin-user-invitation',now,cacheResult:replayWithoutCredential});
   const credentialLinkIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,responseEncryptionKey:deps.invitationResponseEncryptionKey,namespace:'admin-user-credential-link',now,cacheResult:replayWithoutCredential});
   const providerAccessIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,namespace:'admin-provider-group-access',method:'PUT',now});
@@ -406,6 +415,7 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         // Only a committed decision may release an invitation. Replay data contains no bearer.
         const outbox:{mail?:{url:string;email:string;locale:Locale;digest:string;expires:number}}={};
         const result=invitationIdempotency.execute(operation,request,(tx,at)=>{
+          const review=currentAdmin(request,at,'admin:users','member.invite');
           const row=tenant.get(deps.database.prepare<[TenantId,string],{email:string;displayName:string;locale:Locale;requested_at:number;
             decision:string|null;invited_user_id:string|null;delivery_until:number}>(`SELECT email,display_name displayName,locale,requested_at,
             decision,invited_user_id,delivery_until FROM community_registrations WHERE tenant_id=? AND id=?`),id);
@@ -426,7 +436,7 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
           if(first?!!account:row.decision!=='approve'||row.delivery_until>at||!account||account.status!=='invited'||
             account.id!==row.invited_user_id)
             throw new AdminError(409,'Application already reviewed');
-          const created=first?createUser({...request,body:{email:row.email,displayName:row.displayName,locale:row.locale,role:'member'}},
+          const created=first?createUser({...review,body:{email:row.email,displayName:row.displayName,locale:row.locale,role:'member'}},
             deps,tx,at,permit):null;
           const userId=created?(created.body as {item:{id:string}}).item.id:row.invited_user_id!;
           const roles=tenant.all(deps.statements.listUserRoles,userId);
@@ -462,14 +472,18 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
             url:mail.url,expiresAt:mail.expires,timeZone:'UTC'}));
           sent=now()<mail.expires;
         }catch{sent=false}
-        const updated=tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
-          SET delivery_until=?,sent_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND activation_digest=?`),
-          sent?mail.expires:0,sent?now():null,id,mail.digest);
-        if(!sent||updated.changes!==1){
+        const delivered=deps.database.transaction(()=>{
+          const at=now();
+          currentAdmin(request,at,'admin:users','member.invite');
+          const updated=tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+            SET delivery_until=?,sent_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND activation_digest=?`),
+            sent?mail.expires:0,sent?at:null,id,mail.digest);
+          if(sent&&updated.changes===1)return true;
           deps.database.prepare('UPDATE credential_links SET superseded_at=? WHERE tenant_id=? AND token_sha256=? AND consumed_at IS NULL')
-            .run(now(),tenant.tenantId,mail.digest);
-          throw new AdminError(503,'Invitation delivery failed. Retry from the review list.','SERVICE_UNAVAILABLE');
-        }
+            .run(at,tenant.tenantId,mail.digest);
+          return false;
+        }).immediate();
+        if(!delivered)throw new AdminError(503,'Invitation delivery failed. Retry from the review list.','SERVICE_UNAVAILABLE');
         return result;
       }
       if(operation==='admin.users.create'){
@@ -542,8 +556,15 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         const mime=sniffMime(bytes);if(mime!=='image/png'&&mime!=='image/jpeg'&&mime!=='image/webp')throw new AdminError(422,'The brand icon must contain PNG, JPEG, or WebP image data',undefined,'icon_type_refused');
         const dimensions=imageDimensions(bytes,mime);if(!dimensions||!imagePixelsAllowed(dimensions,4_000_000))throw new AdminError(422,'The brand icon has invalid or excessive pixel dimensions',undefined,'icon_dimensions_invalid');
         const tenantId=request.tenant!.principal.tenantId,sha256=createHash('sha256').update(bytes).digest('hex'),fileId=randomUUID(),storageKey=`${tenantId}/branding/${sha256}`;
-        await brandBlobs.put(storageKey,bytes);
-        deps.audit.transact(tx=>{deps.database.prepare('UPDATE tenant_settings SET brand_icon_file_id=?,brand_icon_mime=?,brand_icon_sha256=?,updated_at=?,updated_by_user_id=? WHERE tenant_id=?').run(fileId,mime,sha256,now(),request.tenant!.principal.userId,tenantId);tx.append({tenantId,action:'admin.tenant_setting_changed',actor:{type:'user',id:request.tenant!.principal.userId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:'tenant',id:tenantId},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http'},metadata:{fields:['brand_icon_file_id','brand_icon_mime','brand_icon_sha256']}})});
+        await brandBlobs.stage(storageKey,bytes,publish=>deps.audit.transact(tx=>{
+          const at=now(),actor=currentAdmin(request,at,'admin:settings','tenant.update').tenant.principal;
+          deps.database.prepare(`UPDATE tenant_settings SET brand_icon_file_id=?,brand_icon_mime=?,brand_icon_sha256=?,
+            updated_at=?,updated_by_user_id=? WHERE tenant_id=?`).run(fileId,mime,sha256,at,actor.userId,tenantId);
+          tx.append({tenantId,action:'admin.tenant_setting_changed',actor:{type:'user',id:actor.userId,sessionId:actor.sessionId,ip:null,userAgent:null,authMethod:null},
+            target:{type:'tenant',id:tenantId},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http'},
+            metadata:{fields:['brand_icon_file_id','brand_icon_mime','brand_icon_sha256']}});
+          publish();
+        }));
         return{status:201,body:{fileId,mimeType:mime,sha256,width:dimensions.width,height:dimensions.height,url:'/api/v1/deployment/icon'}};
       }
       return deps.audit.transact(tx=>{
@@ -634,7 +655,7 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     const row=tenant.get(deps.statements.updateUser,optionalString(input.displayName,200)??null,status??null,optionalLocale(input.locale,'locale')??null,updatedAt,target,expected);
     if(!row){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource was not found')}
     if(status==='suspended'){
-      tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_suspended',target);
+      tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_suspended',target,at);
       revokeKeys(target,'admin_suspended');
     }
     // Accounts suspended before key revocation was introduced may still have keys.
@@ -652,7 +673,7 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     const expected=expectedVersion(request),updatedAt=Math.max(at,expected+1),deleted=tenant.run(deps.statements.deleteUser,updatedAt,updatedAt,target,expected);
     if(deleted.changes===0){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource not found')}
     tenant.run(deps.statements.cancelUserCredentialLinks,updatedAt,target);
-    tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_deprovisioned',target);
+    tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_deprovisioned',target,at);
     revokeKeys(target,'admin_deprovisioned');
     audit('admin.user_deleted',target);return {status:204};
   }
@@ -853,7 +874,7 @@ function forceLogoutUser(request:RouteRequest,deps:AdminAdapterDependencies,tx:A
   const tenant=db(request),target=request.params.id!,current=tenant.get(deps.statements.getUser,target);
   if(!current)throw new AdminError(404,'Resource not found');
   if(target!==request.tenant!.principal.userId){permit(request,'member.suspend');requireAccountAccess(request,tenantRoles(tenant.all(deps.statements.listUserRoles,target).map(row=>String(row.key))))}
-  const revoked=tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_forced_logout',target).changes;
+  const revoked=tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_forced_logout',target,at).changes;
   tx.append({tenantId:tenant.tenantId,action:'identity.sessions_revoked_all',
     actor:{type:'user',id:request.tenant!.principal.userId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},
     target:{type:'user',id:target},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},

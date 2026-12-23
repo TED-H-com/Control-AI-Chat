@@ -5,6 +5,41 @@ use ISO 8601.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-23
+
+This patch adds no migration or new environment variable and changes no dependencies.
+
+### Security
+
+- A sign-in that was still checking the password could finish after a password change, a
+  suspension or newly enabled MFA, and sign in with the old password or without MFA. Sign-in now
+  reads the account again when it issues the session or MFA challenge. Changing or resetting a
+  password cancels pending MFA sign-ins.
+- A password change, MFA setup, verification or removal, or **Sign out other sessions** could
+  still complete after the session that started it was signed out or expired, or its account or
+  workspace was suspended. Each now checks the session and the account when it saves the change.
+- Browser writes checked the session and permissions before the request body arrived. A session
+  that ended, or an administrator who lost a role or permission, while a slow request was still
+  being sent could complete the write with the earlier access, for example issue a password reset
+  link or change a role. After reading the body the server now checks the session and the route's
+  permission again and answers `401` or `403`, and writes that wait on other work recheck inside
+  their transaction. This covers user and group administration, application decisions, provider
+  credentials, settings and the brand icon, rules, detectors, budgets, models, assistants, the
+  violation workflow, approval decisions, audit exports, project file uploads, browser chat and
+  program key deletion.
+- Program key requests check the key, its grant and the account again after reading the request,
+  so a key deleted or an account suspended during an upload or chat request is refused.
+- While the audit log could not be written, community registration answered `500` for a new
+  address and `202` for a known one. Every address now gets the same retryable `503`, and repeated
+  attempts are still limited.
+
+### Fixed
+
+- **Sign out other sessions** revoked the sessions even when its audit event could not be written.
+  Both now commit together. Sign-out of other sessions, password changes and resets, and an
+  administrator's forced sign-out, suspension or deprovisioning count only sessions that had not
+  expired, and record the time of the change.
+
 ## [1.0.2] - 2026-12-23
 
 ### Added
@@ -183,6 +218,7 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - In 1.0.0 and 1.0.1, program keys could survive account reactivation or a second
   factor change. See the fix in [1.0.2].
 
+[1.0.3]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.3
 [1.0.2]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.2
 [1.0.1]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.1
 [1.0.0]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.0

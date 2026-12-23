@@ -13,17 +13,17 @@ import {createAssistantDraftAdapter} from './draft-from-url-route.js';
 
 const MODEL='11111111-1111-4111-8111-111111111111';
 const SOURCE='https://example.test/public';
-function fixture(){
+function fixture(revokeDuringDraft=false){
  const tenantId=randomUUID() as TenantId,userId=randomUUID(),sessionId=randomUUID(),now=Date.now();
  db.prepare("INSERT INTO tenants(id,slug,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)").run(tenantId,tenantId,'Draft replay',now,now);
  db.prepare("INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,?,'Owner','hash','active',?,?)").run(userId,tenantId,`${userId}@example.test`,now,now);
- let calls=0;
- const adapter=createAssistantDraftAdapter({database:db,audit,hmacKey:Buffer.alloc(32,5),draftFromUrl:async()=>{calls+=1;return{name:'Helper',description:'Useful',systemPrompt:'Be helpful'}}});
+ let calls=0,active=true;
+ const adapter=createAssistantDraftAdapter({database:db,audit,hmacKey:Buffer.alloc(32,5),draftFromUrl:async()=>{calls+=1;if(revokeDuringDraft)active=false;return{name:'Helper',description:'Useful',systemPrompt:'Be helpful'}}});
  const receipts=()=>db.prepare('SELECT * FROM idempotency_records WHERE tenant_id=? ORDER BY id').all(tenantId) as Array<{method:string;path:string;status:string;response_json:string|null}>;
  const snapshot=()=>({receipts:receipts(),calls});
  const app=(options:{actor?:string;anonymous?:boolean;allowed?:boolean})=>{
   const mounted=new Hono<{Variables:AppVariables}>();mounted.onError(handleRequestError);
-  mounted.use('*',async(c,next)=>{c.set('requestId','assistant-draft-replay');if(!options.anonymous)c.set('tenant',{principal:{tenantId,userId:options.actor??userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(options.allowed===false?[]:['assistant:write'])},db:forTenant({tenantId}),requestId:'assistant-draft-replay',now:new Date()});await next()});
+  mounted.use('*',async(c,next)=>{c.set('requestId','assistant-draft-replay');c.set('reauthenticate',()=>active?c.get('tenant')?.principal??null:null);if(!options.anonymous)c.set('tenant',{principal:{tenantId,userId:options.actor??userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(options.allowed===false?[]:['assistant:write'])},db:forTenant({tenantId}),requestId:'assistant-draft-replay',now:new Date()});await next()});
   mountDefinitions(mounted,{execute:(operation,request)=>adapter.execute(operation,request)},routeDefinitions.filter(route=>route.operation==='assistants.draftFromUrl'));
   return mounted;
  };
@@ -71,7 +71,7 @@ test('a failed assistant draft drops its claim so the same key can recover',asyn
  let calls=0,fail=true;
  const adapter=createAssistantDraftAdapter({database:db,audit,hmacKey:Buffer.alloc(32,5),draftFromUrl:async()=>{calls+=1;if(fail)throw new DraftError('EMPTY_SOURCE');return{name:'Helper',description:'Useful',systemPrompt:'Be helpful'}}});
  const app=new Hono<{Variables:AppVariables}>();app.onError(handleRequestError);
- app.use('*',async(c,next)=>{c.set('requestId','assistant-draft-replay');c.set('tenant',{principal:{tenantId,userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(['assistant:write'])},db:forTenant({tenantId}),requestId:'assistant-draft-replay',now:new Date()});await next()});
+ app.use('*',async(c,next)=>{c.set('requestId','assistant-draft-replay');c.set('reauthenticate',()=>c.get('tenant')?.principal??null);c.set('tenant',{principal:{tenantId,userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(['assistant:write'])},db:forTenant({tenantId}),requestId:'assistant-draft-replay',now:new Date()});await next()});
  mountDefinitions(app,{execute:(operation,request)=>adapter.execute(operation,request)},routeDefinitions.filter(route=>route.operation==='assistants.draftFromUrl'));
  const send=()=>app.request('/assistants/draft-from-url',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'recover'},body:JSON.stringify({url:SOURCE,modelCatalogId:MODEL})});
  assert.equal((await send()).status,422);assert.equal(calls,1);
@@ -85,4 +85,12 @@ test('assistant draft POST enforces authentication, permission and an explicit v
  for(const [key,options,status,code] of [[null,{anonymous:true},401,'UNAUTHENTICATED'],[null,{allowed:false},403,'FORBIDDEN'],[null,{},400,'INVALID_REQUEST'],['a'.repeat(129),{},422,'INVALID_REQUEST'],['valid',{body:{url:'',modelCatalogId:MODEL}},422,'VALIDATION_FAILED']] as const){
   const response=await f.request(key,options);assert.equal(response.status,status);assert.equal((await response.json() as {error:{code:string}}).error.code,code);assert.deepEqual(f.snapshot(),before);
  }
+});
+
+test('session revocation during assistant generation prevents returning or storing the draft',async()=>{
+ const f=fixture(true);
+ const response=await f.request('cancelled');
+ assert.equal(response.status,401);
+ assert.deepEqual(f.snapshot(),{receipts:[],calls:1});
+ assert.equal(db.prepare('SELECT COUNT(*) FROM audit_events WHERE tenant_id=?').pluck().get(f.tenantId),0);
 });

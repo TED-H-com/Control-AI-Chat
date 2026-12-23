@@ -24,7 +24,7 @@ function fixture(){
  const snapshot=()=>({rows:db.prepare('SELECT * FROM provider_config WHERE tenant_id=? ORDER BY provider_key').all(tenantId),events:db.prepare('SELECT * FROM audit_events WHERE tenant_id=? ORDER BY sequence').all(tenantId),receipts:receipts()});
  const app=(options:{actor?:string;anonymous?:boolean;allowed?:boolean})=>{
   const mounted=new Hono<{Variables:AppVariables}>();mounted.onError(handleRequestError);
-  mounted.use('*',async(c,next)=>{c.set('requestId','provider-credential-replay');if(!options.anonymous)c.set('tenant',{principal:{tenantId,userId:options.actor??userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(options.allowed===false?[]:['admin:settings'])},db:forTenant({tenantId}),requestId:'provider-credential-replay',now:new Date()});await next()});
+  mounted.use('*',async(c,next)=>{c.set('requestId','provider-credential-replay');c.set('reauthenticate',()=>c.get('tenant')?.principal??null);if(!options.anonymous)c.set('tenant',{principal:{tenantId,userId:options.actor??userId,membershipId:userId,sessionId,roles:['owner'],permissions:new Set(options.allowed===false?[]:['admin:settings'])},db:forTenant({tenantId}),requestId:'provider-credential-replay',now:new Date()});await next()});
   mountDefinitions(mounted,services,routeDefinitions.filter(route=>route.operation==='admin.providers.clearCredential'||route.operation==='admin.providers.setCredential'));
   return mounted;
  };

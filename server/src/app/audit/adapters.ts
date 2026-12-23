@@ -1,3 +1,4 @@
+import { sessionPrincipal } from '../../lib/identity/principal.js';
 import { normalizeBounded } from '../../lib/unicode.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -157,7 +158,7 @@ export function createAuditRouteAdapter(deps:AuditAdapterDependencies):AuditRout
         if(newlyQueued)deps.approvalReleaseQueue!.wake();
         return result;
       }
-      if(operation==='audit.createExport') return await createExport(deps,search,context,request,now(),now);
+      if(operation==='audit.createExport') return await createExport(deps,search,context,request,now);
       if(operation==='audit.export') { const row=tenant.db.get(exportById,required(request.params.id)); return row?{body:exportView(row)}:error(request,404,'NOT_FOUND','Export not found'); }
       if(operation==='audit.download') { const row=tenant.db.get(exportById,required(request.params.id)); if(!row)return error(request,404,'NOT_FOUND','Export not found'); if(row.status!=='completed'||!row.storage_path)return error(request,409,'CONFLICT','Export is not ready'); if(row.expires_at_ms<=now())return error(request,404,'NOT_FOUND','Export expired'); const bytes=await readFile(row.storage_path); return {body:new Uint8Array(bytes),headers:{'Content-Type':contentType(row.format),'Content-Disposition':`attachment; filename="audit-${row.id}.${extension(row.format)}"`}}; }
       throw new Error(`NotImplemented: audit operation ${operation}`);
@@ -600,6 +601,11 @@ function decide(deps:AuditAdapterDependencies,request:RouteRequest,expiry:Expiry
   if(!['approve','deny'].includes(decision))throw new TypeError('decision must be approve or deny');
   if(!Number.isSafeInteger(version)||version<1)throw new TypeError('A valid approval version is required');
   const id=required(request.params.id);
+  const reviewer=sessionPrincipal(deps.database,t.principal,nowMs);
+  if(!reviewer)return error(request,401,'UNAUTHENTICATED','Authentication required');
+  if(!reviewer.permissions.has('approval:decide'))return error(request,403,'FORBIDDEN','Insufficient permission');
+  if(!reviewer.roles.some(role=>role==='owner'||role==='compliance'))
+    return error(request,403,'FORBIDDEN',decision==='approve'?'Only an owner or compliance reviewer may release approved content':'Insufficient permission');
   const expirable=t.db.get(expiry.byId,id,nowMs);if(expirable)expireApprovalCandidates(deps,request,expiry,nowMs,[expirable],tx);
   const row=t.db.get(deps.database.prepare<[TenantId,string],DecisionRow>(`SELECT a.id,a.violation_id,a.gate_decision_id,a.requesting_user_id,a.status,a.version,a.expires_at_ms,
     v.version violation_version,v.status violation_status,v.group_id,v.conversation_id,v.message_id,v.detector
@@ -609,7 +615,6 @@ function decide(deps:AuditAdapterDependencies,request:RouteRequest,expiry:Expiry
   if(row.status==='expired')return error(request,409,'APPROVAL_EXPIRED','Approval expired; refresh the queue');
   if(decision==='approve'){
     if(!deps.approvalReleaseAvailable||!deps.approvalReleaseQueue)return error(request,503,'SERVICE_UNAVAILABLE','Approval release is not available; the request remains pending');
-    if(!t.principal.roles.some(role=>role==='owner'||role==='compliance'))return error(request,403,'FORBIDDEN','Only an owner or compliance reviewer may release approved content');
     const session=t.db.get(deps.database.prepare(`WITH tenant_scope(id,now_ms) AS (VALUES (?,?)) SELECT s.auth_method,s.created_at,s.mfa_verified_at_ms,u.totp_enabled_at
       FROM sessions s JOIN users u ON u.tenant_id=s.tenant_id AND u.id=s.user_id
       WHERE s.tenant_id=(SELECT id FROM tenant_scope) AND s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>(SELECT now_ms FROM tenant_scope)`) as Database.Statement<[TenantId,...unknown[]],{auth_method:string;created_at:number;mfa_verified_at_ms:number|null;totp_enabled_at:number|null}>,nowMs,t.principal.sessionId,t.principal.userId);
@@ -671,7 +676,32 @@ function approvalDecisionReason(value:unknown):string{
   return scrubSecrets(reason);
 }
 
-async function createExport(deps:AuditAdapterDependencies,search:AuditSearch,context:ReadContext,request:RouteRequest,nowMs:number,now:()=>number):Promise<RouteResult>{const t=request.tenant!,input=object(request.body),format=String(input.format??'');if(!['csv','json','ndjson'].includes(format))throw new TypeError('format must be csv, json, or ndjson');const fields=validateAuditExportFields(input.fields),fieldsJson=fields.length===AUDIT_EXPORT_FIELDS.length?null:JSON.stringify(fields);const rawFilters=object(input.filters??{}),filterInput=Object.fromEntries(Object.entries(rawFilters).map(([key,value])=>[key,String(value)])),filters=query(context,filterInput),id=randomUUID(),expires=nowMs+24*60*60_000;await mkdir(deps.exportDirectory,{recursive:true});deps.audit.transact(tx=>{t.db.run(deps.database.prepare("INSERT INTO audit_exports(tenant_id,id,requested_by_user_id,format,include_content,filters_json,fields_json,status,created_at_ms,expires_at_ms) VALUES(?,?,?,?,0,?,?,'pending',?,?)") as Database.Statement<[TenantId,...unknown[]]>,id,t.principal.userId,format,JSON.stringify(filters),fieldsJson,nowMs,expires);tx.append({tenantId:t.principal.tenantId,action:'admin.audit_export_requested',actor:{type:'user',id:t.principal.userId,sessionId:t.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:'tenant',id:t.principal.tenantId},outcome:'pending',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:nowMs},metadata:{exportId:id,format,filterNames:filterNames(filterInput),includeContent:false}})});void generate(deps,search,request,id,format as AuditExportFormat,filters,fields,now).catch(()=>undefined);return {status:202,body:{id,format,status:'pending',createdAt:new Date(nowMs).toISOString(),expiresAt:new Date(expires).toISOString()}};}
+async function createExport(deps:AuditAdapterDependencies,search:AuditSearch,context:ReadContext,request:RouteRequest,now:()=>number):Promise<RouteResult>{
+  const t=request.tenant!,input=object(request.body),format=String(input.format??'');
+  if(!['csv','json','ndjson'].includes(format))throw new TypeError('format must be csv, json, or ndjson');
+  const fields=validateAuditExportFields(input.fields),fieldsJson=fields.length===AUDIT_EXPORT_FIELDS.length?null:JSON.stringify(fields);
+  const rawFilters=object(input.filters??{}),filterInput=Object.fromEntries(Object.entries(rawFilters).map(([key,value])=>[key,String(value)]));
+  const filters=query(context,filterInput),id=randomUUID();
+  await mkdir(deps.exportDirectory,{recursive:true});
+  const result=deps.audit.transact(tx=>{
+    const at=now(),actor=sessionPrincipal(deps.database,t.principal,at);
+    if(!actor)return error(request,401,'UNAUTHENTICATED','Authentication required');
+    if(!actor.permissions.has('audit:export'))return error(request,403,'FORBIDDEN','Insufficient permission');
+    const expires=at+24*60*60_000;
+    t.db.run(deps.database.prepare(`INSERT INTO audit_exports(tenant_id,id,requested_by_user_id,format,include_content,
+      filters_json,fields_json,status,created_at_ms,expires_at_ms) VALUES(?,?,?,?,0,?,?,'pending',?,?)`) as Database.Statement<[TenantId,...unknown[]]>,
+      id,actor.userId,format,JSON.stringify(filters),fieldsJson,at,expires);
+    tx.append({tenantId:actor.tenantId,action:'admin.audit_export_requested',
+      actor:{type:'user',id:actor.userId,sessionId:actor.sessionId,ip:null,userAgent:null,authMethod:null},
+      target:{type:'tenant',id:actor.tenantId},outcome:'pending',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},
+      metadata:{exportId:id,format,filterNames:filterNames(filterInput),includeContent:false}});
+    return {actor,at,expires};
+  });
+  if(!('actor' in result))return result;
+  const {actor,at,expires}=result;
+  void generate(deps,search,{...request,tenant:{...t,principal:actor}},id,format as AuditExportFormat,filters,fields,now).catch(()=>undefined);
+  return {status:202,body:{id,format,status:'pending',createdAt:new Date(at).toISOString(),expiresAt:new Date(expires).toISOString()}};
+}
 async function generate(deps:AuditAdapterDependencies,search:AuditSearch,request:RouteRequest,id:string,format:AuditExportFormat,filters:AuditSearchQuery,fields:readonly AuditExportField[],now:()=>number):Promise<void>{
   const tenantId=request.tenant!.principal.tenantId,temp=join(deps.exportDirectory,`.${id}.tmp`),dest=join(deps.exportDirectory,`${id}.${extension(format)}`);
   let rows:AuditSearchRow[]=[],byteCount=0,digest:string|null=null;

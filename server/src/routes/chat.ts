@@ -1,3 +1,4 @@
+import { refreshTenant } from './http.js';
 import { Hono } from 'hono';
 import { apiError, errorEnvelope } from '../lib/http/index.js';
 import { PINNABLE_PROVIDERS, type ChatInput, type ChatMode, type EditResendInput, type GateAction, type RegenerateInput, type StreamEvent } from '../shared/api.js';
@@ -35,8 +36,8 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
   const app=new Hono<RouteEnv>();
   for (const [path,mode] of [['/chat/runs','create'],['/chat/runs/regenerate','regenerate'],['/chat/runs/edit-resend','edit-resend']] as const) {
     app.post(path,async c => {
-      const tenant=c.get('tenant'); if(!tenant) return apiError(c,401,'UNAUTHENTICATED','Authentication required');
-      if(!tenant.principal.permissions.has('chat:use')) return apiError(c,403,'FORBIDDEN','Insufficient permission');
+      const initial=c.get('tenant'); if(!initial) return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+      if(!initial.principal.permissions.has('chat:use')) return apiError(c,403,'FORBIDDEN','Insufficient permission');
       const idempotencyKey=c.req.header('Idempotency-Key');if(!idempotencyKey) return apiError(c,400,'INVALID_REQUEST','Idempotency-Key is required');
       let input:ChatInput|RegenerateInput|EditResendInput; try { input=await c.req.json<ChatInput|RegenerateInput|EditResendInput>(); } catch { return apiError(c,400,'INVALID_REQUEST','Request body is not valid JSON'); }
       if(input===null||typeof input!=='object'||Array.isArray(input))return apiError(c,400,'INVALID_REQUEST','Request body must be a JSON object');
@@ -65,6 +66,8 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
       if(chatMode==='multi_model'&&(modelId!==undefined||provider!==undefined))return apiError(c,422,'VALIDATION_FAILED','multi_model chooses its own fast models',{details:{reason:'chat_multi_model_target_refused'}});
       const requestMode=(chatMode??'auto') as ChatMode;
       const requestHash=await crypto.subtle.digest('SHA-256',encoder.encode(canonical(input))).then(bytes=>Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join(''));
+      const tenant=refreshTenant(c,'chat:use');
+      if(tenant instanceof Response)return tenant;
       let prepared;try{prepared=await services.createRun(tenant,input,mode,{key:idempotencyKey,requestHash,method:'POST',path:c.req.path});}catch(error){
         if(error instanceof Error&&error.message==='IDEMPOTENCY_KEY_REUSED')return apiError(c,409,'INVALID_REQUEST','Idempotency-Key was already used with a different request',{details:{reason:'chat_idempotency_reused'}});
         const code=typeof error==='object'&&error!==null&&'code' in error?String(error.code):'';

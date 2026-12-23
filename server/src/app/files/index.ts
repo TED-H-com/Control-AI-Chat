@@ -204,14 +204,20 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
     if(!projectId)return error(request,422,'VALIDATION_FAILED','projectId is required');
     if(!tenant.get(statements.project,projectId,principal.userId))return error(request,404,'RESOURCE_NOT_FOUND','Project not found');
 
+    const reauthorize=request.tenant!.reauthorize;
+    const denied=(metadata:JsonObject)=>deps.audit.transact(tx=>{
+      reauthorize?.();
+      record(tx,request,'chat.file_uploaded','denied',null,projectId,metadata);
+    });
     const bytes=new Uint8Array(await source.arrayBuffer());
+    reauthorize?.();
     if(bytes.byteLength===0)return error(request,422,'VALIDATION_FAILED','The uploaded file is empty');
     const configured=tenant.get(statements.uploadLimit)?.max_upload_bytes;
     if(!Number.isSafeInteger(configured)||configured!<1)return error(request,500,'INTERNAL_ERROR','The tenant upload limit is unavailable',true);
     const uploadLimit=Math.min(configured!,MAX_BYTES);
     if(bytes.byteLength>uploadLimit){
       const name=filename(source.name??'upload');
-      record(deps.audit,request,'chat.file_uploaded','denied',null,projectId,
+      denied(
         {fileName:name,byteSize:bytes.byteLength,configuredLimitBytes:configured!,effectiveLimitBytes:uploadLimit,reason:'FILE_TOO_LARGE'});
       return error(request,413,'FILE_TOO_LARGE',`The uploaded file exceeds ${uploadLimit} bytes`);
     }
@@ -221,13 +227,13 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
     // container before extracting, and refuses executable or mismatched bytes.
     const extraction=await extract(bytes,source.type??'',name);
     if('busy' in extraction){
-      record(deps.audit,request,'chat.file_uploaded','denied',null,projectId,{fileName:name,byteSize:bytes.byteLength,reason:'EXTRACTION_BUSY'});
+      denied({fileName:name,byteSize:bytes.byteLength,reason:'EXTRACTION_BUSY'});
       return error(request,503,'SERVICE_UNAVAILABLE','File extraction is at capacity; try again shortly',true);
     }
     if('refused' in extraction) {
       // A refused upload is precisely the event a governance log exists to hold, so it is recorded
       // before the 422 rather than dropped as "nothing happened".
-      record(deps.audit,request,'chat.file_uploaded','denied',null,projectId,{fileName:name,byteSize:bytes.byteLength,declaredMimeType:source.type??'',reason:'FILE_TYPE_NOT_ALLOWED',extractionCode:extraction.refused});
+      denied({fileName:name,byteSize:bytes.byteLength,declaredMimeType:source.type??'',reason:'FILE_TYPE_NOT_ALLOWED',extractionCode:extraction.refused});
       const tooLarge=extraction.refused==='FILE_TOO_LARGE';
       return error(request,tooLarge?413:422,tooLarge?'FILE_TOO_LARGE':'FILE_TYPE_NOT_ALLOWED',tooLarge?'The uploaded file exceeds the extraction limit':'This file type is not allowed');
     }
@@ -240,9 +246,10 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
     // same bytes are two rows.
     const storageKey=`${principal.tenantId}/${projectId}/${sha256}`;
     return withBlobLock(storageKey,async()=>{
-      await blobs.put(storageKey,bytes);
-      const at=now();
-      const row=deps.audit.transact(tx=>{
+      reauthorize?.();
+      const commit=(publish:()=>void)=>deps.audit.transact(tx=>{
+        reauthorize?.();
+        const at=now();
         const inserted=tenant.get(statements.insert,randomUUID(),projectId,principal.userId,name,storageKey,mimeType,bytes.byteLength,sha256,extraction.status,extraction.text,extraction.error,at);
         const current=inserted??tenant.get(statements.bySha,projectId,sha256);
         if(!current)throw new Error('project_files insert reported no row for a project that exists');
@@ -250,8 +257,15 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
         record(tx,request,'chat.project_file_added','success',current.id,projectId,{projectId,fileId:current.id});
         record(tx,request,'chat.file_extracted',extraction.status==='ready'?'success':'failure',current.id,projectId,
           {access:'pipeline',mimeType,characters:extraction.text?.length??0,status:extraction.status,errorCode:extraction.error,warnings:[...extraction.warnings]});
+        publish();
         return current;
       });
+      let row:FileRow;
+      if(blobs.stage)row=await blobs.stage(storageKey,bytes,commit);
+      else{
+        await blobs.put(storageKey,bytes);
+        row=commit(()=>{});
+      }
       // Extraction is settled, but file-direction policy is evaluated only when the file is attached to
       // a message. 202 therefore means accepted into the governed file lifecycle, not provider-cleared.
       return {status:202,body:detail(row)};

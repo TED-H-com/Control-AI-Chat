@@ -91,6 +91,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
   return {execute(operation,request,work){
     const state=requestState(operation,request);
     return deps.audit.transact(tx=>{
+      state.tenant.reauthorize?.();
       const existing=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
       if(existing)return replay(existing,state.fingerprint,state.binding);
       const at=now();
@@ -112,6 +113,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
     const result=(async()=>{
       const commit=await prepare();
       return deps.audit.transact(tx=>{
+        state.tenant.reauthorize?.();
         const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
         if(raced)return replay(raced,state.fingerprint,state.binding);
         const at=now(),result=commit(tx,at),status=result.status??200;
@@ -136,6 +138,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
       let claimed:Claim;
       try{
         claimed=deps.audit.transact(()=>{
+          state.tenant.reauthorize?.();
           const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
           if(raced){
             if(raced.status==='completed')return {kind:'replay',result:replay(raced,state.fingerprint,state.binding)};
@@ -163,6 +166,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
       try{
         const commit=await prepare();
         return deps.audit.transact(tx=>{
+          state.tenant.reauthorize?.();
           const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
           if(raced?.status==='completed')return replay(raced,state.fingerprint,state.binding);
           const at=now(),result=commit(tx,at),status=result.status??200;
@@ -189,6 +193,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
     const result=await work(),status=result.status??200;
     if(status<200||status>=300)return result;
     return deps.audit.transact(()=>{
+      state.tenant.reauthorize?.();
       const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
       if(raced)return replay(raced,state.fingerprint,state.binding);
       state.tenant.db.run(insert,randomUUID(),state.tenant.principal.userId,method,state.path,state.key,state.fingerprint,serialized(result,state.binding),at,at,at);

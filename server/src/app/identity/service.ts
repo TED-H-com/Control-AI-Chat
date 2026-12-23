@@ -3,7 +3,8 @@ import {communityRegistration,registrationTarget} from './registration.js';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { RouteRequest, RouteResult } from '../../routes/types.js';
-import type { TenantId } from '../../shared/types.js';
+import { sessionPrincipal } from '../../lib/identity/principal.js';
+import type { RequestPrincipal, TenantId } from '../../shared/types.js';
 import { forTenant } from '../../lib/db.js';
 import {revokeUserGatewayKeys} from '../../lib/gateway-keys.js';
 import { decryptSecret, encryptSecret, generateRecoveryCodes, generateTotpSecret, otpauthUri, recoveryCodeDigest, verifyTotp, type EncryptionKey } from '../../lib/identity/mfa.js';
@@ -47,6 +48,21 @@ interface SessionListRow {id:string;auth_method:string;created_at:number;last_se
 export function createIdentityService(options:IdentityServiceOptions):{execute(operation:string,request:RouteRequest):Promise<RouteResult|null>} {
  const db=options.database,clock=options.now??Date.now,schedule=options.scheduler??((work:()=>void|Promise<void>)=>setImmediate(()=>void work()));
  const userById=db.prepare<[TenantId,string],UserRow>('SELECT * FROM users WHERE tenant_id=? AND id=?');
+ const loginQuery=`SELECT u.*,t.status tenant_status FROM users u JOIN tenants t ON t.id=u.tenant_id
+   WHERE u.deleted_at IS NULL AND u.password_hash IS NOT NULL`;
+ const loginById=db.prepare<[TenantId,string],LoginRow>(`${loginQuery} AND u.tenant_id=? AND u.id=?`);
+ const loginBySlug=db.prepare<[string,string],LoginRow>(`${loginQuery} AND t.slug=? AND u.email=?`);
+ const loginByEmail=db.prepare<[string],LoginRow>(`${loginQuery} AND u.email=? ORDER BY u.tenant_id LIMIT 2`);
+ function loginAccount(email:string,slug:string|null):LoginRow|undefined{
+  if(slug)return loginBySlug.get(slug,email);
+  const matches=loginByEmail.all(email);
+  return matches.length===1?matches[0]:undefined;
+ }
+ function requireLiveSession(actor:RequestPrincipal):number{
+  const at=clock();
+  if(!sessionPrincipal(db,actor,at))throw new IdentityError('UNAUTHENTICATED','Authentication required');
+  return at;
+ }
  const meById=db.prepare<[TenantId,string],MeRow>(`SELECT u.id,u.tenant_id,u.email,u.display_name,u.password_hash,u.status,u.email_verified_at,u.totp_secret_ciphertext,u.totp_enabled_at,u.created_at,u.updated_at,u.locale,u.density,u.color_mode,
    t.name tenant_name,t.slug tenant_slug
    FROM users u JOIN tenants t ON t.id=u.tenant_id
@@ -56,8 +72,8 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
  const permissionsForUser=db.prepare<[TenantId,string],{permission_key:string}>('SELECT DISTINCT rp.permission_key FROM user_roles ur JOIN role_permissions rp ON rp.role_id=ur.role_id WHERE ur.tenant_id=? AND ur.user_id=? ORDER BY rp.permission_key');
  const roleForUser=db.prepare<[TenantId,string],{key:TenantRole}>("SELECT r.key FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE ur.tenant_id=? AND ur.user_id=? AND r.key IN ('owner','admin','compliance','member') ORDER BY CASE r.key WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'compliance' THEN 2 ELSE 3 END LIMIT 1");
  const recentMfaSession=db.prepare(`WITH tenant_scope(id,now_ms,cutoff_ms) AS (VALUES (?,?,?)) SELECT id FROM sessions WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND user_id=? AND auth_method='mfa' AND mfa_verified_at_ms IS NOT NULL AND mfa_verified_at_ms>=(SELECT cutoff_ms FROM tenant_scope) AND revoked_at IS NULL AND expires_at>(SELECT now_ms FROM tenant_scope)`) as Database.Statement<[TenantId,...unknown[]],{id:string}>;
- const revokeOtherSessionsStmt=db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE sessions SET revoked_at=?,revoke_reason=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND user_id=? AND id<>? AND revoked_at IS NULL') as Database.Statement<[TenantId,...unknown[]]>;
- const revokeOtherSessions=(scope:ReturnType<typeof forTenant>,userId:string,sessionId:string,at:number,reason:string):number=>scope.run(revokeOtherSessionsStmt,at,reason,userId,sessionId).changes;
+ const revokeOtherSessionsStmt=db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE sessions SET revoked_at=?,revoke_reason=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND user_id=? AND id<>? AND revoked_at IS NULL AND expires_at>?') as Database.Statement<[TenantId,...unknown[]]>;
+ const revokeOtherSessions=(scope:ReturnType<typeof forTenant>,userId:string,sessionId:string,at:number,reason:string):number=>scope.run(revokeOtherSessionsStmt,at,reason,userId,sessionId,at).changes;
  const requestClientIp=(request:RouteRequest):string|null=>{const value=request.headers.get('X-Gateway-Client-IP');return value==='unknown'?null:value;};
  const httpAudit=(request:RouteRequest,tenantId:TenantId,action:string,actorUserId:string|null,targetId:string|null,metadata:Readonly<Record<string,unknown>>={},actorSessionId:string|null=null)=>options.audit.append({
   tenantId,action,actorUserId,actorSessionId,requestId:request.requestId,targetId,
@@ -69,9 +85,17 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
   const {principal:p,db:scope}=tenant(request);
   revokeUserGatewayKeys(db,scope,p.userId,key=>httpAudit(request,p.tenantId,'auth.gateway_key_revoked',p.userId,key.id,{reason},p.sessionId));
  };
+ function completeLogin(request:RouteRequest,found:LoginRow,role:TenantRole,at:number,authMethod:'password'|'mfa',recovery=false):RouteResult{
+  const session=createSession(db,{userId:found.id,sessionId:randomUUID(),tenantId:found.tenant_id,role,authMethod,
+    authMethods:recovery?['password','recovery_code']:['password'],mfa:true,sessionVersion:1,jwtSecret:options.jwtSecret,now:at});
+  db.prepare('UPDATE users SET failed_login_count=0,locked_until=NULL,last_login_at=?,updated_at=? WHERE tenant_id=? AND id=?').run(at,at,found.tenant_id,found.id);
+  httpAudit(request,found.tenant_id as TenantId,'auth.login_succeeded',found.id,session.id,{mfaRequired:false});
+  return {body:{user:{id:found.id,email:found.email,displayName:found.display_name},mfaRequired:false,expiresAt:session.accessExpiresAt},
+    headers:{...noStore,'Set-Cookie':[cookie('session',session.accessToken,600),cookie('refresh',session.refreshToken,2_592_000)].join(', ')}};
+ }
  async function execute(operation:string,request:RouteRequest):Promise<RouteResult|null>{
   const input=json(request),at=clock();
-  if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,at,options.recoveryPepper,operation==='auth.communityApply',
+  if(operation==='auth.community'||operation==='auth.communityApply')return communityRegistration(db,request,clock,options.recoveryPepper,operation==='auth.communityApply',
     (tenantId,id)=>options.audit.append({tenantId,action:'auth.registration_submitted',actorUserId:null,actorSessionId:null,
       requestId:request.requestId,targetId:id,clientIp:null,userAgent:null,metadata:{}}));
   if(operation==='auth.passwordForgot'){
@@ -122,15 +146,16 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
   }
   if(operation==='auth.login'){
    if(typeof input.mfaTicket==='string'){
-    const challenge=verifyMfaTicket(input.mfaTicket,options.jwtSecret,at),found=userById.get(challenge.tenantId as TenantId,challenge.userId),code=text(input.code,'code');
-    if(!found||found.status!=='active'||found.email_verified_at===null||found.totp_enabled_at===null||!found.totp_secret_ciphertext||(found.locked_until!==null&&found.locked_until>at))throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
-    const scope=forTenant({tenantId:found.tenant_id as TenantId});
-    if(!scope.get(db.prepare<[TenantId,string,string,number],{id:string}>('SELECT id FROM mfa_login_challenges WHERE tenant_id=? AND user_id=? AND id=? AND expires_at>?'),found.id,challenge.id,at))throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
-    const [keyId,ciphertext]=found.totp_secret_ciphertext.split(':');if(keyId!==options.encryptionKey.id||!ciphertext)throw new IdentityError('ENCRYPTION_KEY_MISSING','MFA encryption key unavailable');
-    const totpValid=verifyTotp(decryptSecret({keyId,ciphertext},[options.encryptionKey]),code,at),recoveryDigest=totpValid?null:recoveryCodeDigest(code,options.recoveryPepper);
-    const recoveryValid=recoveryDigest!==null&&Boolean(scope.get(db.prepare<[TenantId,string,string],{code_digest:string}>('SELECT code_digest FROM mfa_recovery_codes WHERE tenant_id=? AND user_id=? AND code_digest=?'),found.id,recoveryDigest));
-    if(!totpValid&&!recoveryValid){
-     db.transaction(()=>{
+    const ticket=input.mfaTicket;
+    const result=db.transaction(()=>{
+     const at=clock(),challenge=verifyMfaTicket(ticket,options.jwtSecret,at),found=loginById.get(challenge.tenantId as TenantId,challenge.userId),code=text(input.code,'code');
+     if(!found||found.tenant_status!=='active'||found.status!=='active'||found.email_verified_at===null||found.totp_enabled_at===null||!found.totp_secret_ciphertext||(found.locked_until!==null&&found.locked_until>at))throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
+     const scope=forTenant({tenantId:found.tenant_id as TenantId});
+     if(!scope.get(db.prepare<[TenantId,string,string,number],{id:string}>('SELECT id FROM mfa_login_challenges WHERE tenant_id=? AND user_id=? AND id=? AND expires_at>?'),found.id,challenge.id,at))throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
+     const [keyId,ciphertext]=found.totp_secret_ciphertext.split(':');if(keyId!==options.encryptionKey.id||!ciphertext)throw new IdentityError('ENCRYPTION_KEY_MISSING','MFA encryption key unavailable');
+     const totpValid=verifyTotp(decryptSecret({keyId,ciphertext},[options.encryptionKey]),code,at),recoveryDigest=totpValid?null:recoveryCodeDigest(code,options.recoveryPepper);
+     const recoveryValid=recoveryDigest!==null&&Boolean(scope.get(db.prepare<[TenantId,string,string],{code_digest:string}>('SELECT code_digest FROM mfa_recovery_codes WHERE tenant_id=? AND user_id=? AND code_digest=?'),found.id,recoveryDigest));
+     if(!totpValid&&!recoveryValid){
       const failure=scope.get(db.prepare(`WITH tenant_scope(id,lock_at,now_ms) AS (VALUES (?,?,?))
        UPDATE users SET failed_login_count=failed_login_count+1,
         locked_until=CASE WHEN failed_login_count+1>=${MAX_LOGIN_FAILURES} THEN (SELECT lock_at FROM tenant_scope) ELSE locked_until END,
@@ -141,30 +166,21 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
       if(!failure)throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
       if(failure.failed_login_count>=MAX_LOGIN_FAILURES)scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?'),found.id);
       httpAudit(request,found.tenant_id as TenantId,'auth.login_failed',found.id,found.id,{email:found.email,reason:'bad_mfa'});
-     }).immediate();
-     throw new IdentityError('MFA_INVALID','Invalid MFA code');
-    }
-    const assignedRole=roleForUser.get(found.tenant_id as TenantId,found.id)?.key;
-    if(!assignedRole)throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
-    const created=db.transaction(()=>{
+      // Report a bad code only after committing the failed attempt and any lockout.
+      return null;
+     }
+     const assignedRole=roleForUser.get(found.tenant_id as TenantId,found.id)?.key;
+     if(!assignedRole)throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
      if(scope.run(db.prepare<[TenantId,string,string,number]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=? AND id=? AND expires_at>?'),found.id,challenge.id,at).changes!==1)throw new IdentityError('MFA_INVALID','Invalid MFA challenge');
      if(recoveryDigest&&scope.run(db.prepare<[TenantId,string,string]>('DELETE FROM mfa_recovery_codes WHERE tenant_id=? AND user_id=? AND code_digest=?'),found.id,recoveryDigest).changes!==1)throw new IdentityError('MFA_INVALID','Invalid MFA code');
-     const session=createSession(db,{userId:found.id,sessionId:randomUUID(),tenantId:found.tenant_id,role:assignedRole,authMethods:recoveryDigest?['password','recovery_code']:['password'],mfa:true,sessionVersion:1,authMethod:'mfa',jwtSecret:options.jwtSecret,now:at});
-     db.prepare('UPDATE users SET failed_login_count=0,locked_until=NULL,last_login_at=?,updated_at=? WHERE tenant_id=? AND id=?').run(at,at,found.tenant_id,found.id);
-     httpAudit(request,found.tenant_id as TenantId,'auth.login_succeeded',found.id,session.id,{mfaRequired:false});
-     return session;
+     return completeLogin(request,found,assignedRole,at,'mfa',recoveryDigest!==null);
     }).immediate();
-    return {body:{user:{id:found.id,email:found.email,displayName:found.display_name},mfaRequired:false,expiresAt:created.accessExpiresAt},headers:{...noStore,'Set-Cookie':[cookie('session',created.accessToken,600),cookie('refresh',created.refreshToken,2_592_000)].join(', ')}};
+    if(!result)throw new IdentityError('MFA_INVALID','Invalid MFA code');
+    return result;
    }
    const email=normalizeEmail(text(input.email,'email')),password=text(input.password,'password');
    const slug=typeof input.tenantSlug==='string'&&input.tenantSlug.trim()?input.tenantSlug.trim():null;
-   const projection=`SELECT u.id,u.tenant_id,u.email,u.display_name,u.password_hash,u.status,u.email_verified_at,u.totp_secret_ciphertext,u.totp_enabled_at,u.locale,u.created_at,u.updated_at,u.failed_login_count,u.locked_until,t.status tenant_status FROM users u JOIN tenants t ON t.id=u.tenant_id`;
-   let found:LoginRow|undefined;
-   if(slug)found=db.prepare<[string,string],LoginRow>(`${projection} WHERE t.slug=? AND u.email=? AND u.deleted_at IS NULL AND u.password_hash IS NOT NULL`).get(slug,email);
-   else {
-    const matches=db.prepare<[string],LoginRow>(`${projection} WHERE u.email=? AND u.deleted_at IS NULL AND u.password_hash IS NOT NULL ORDER BY u.tenant_id LIMIT 2`).all(email);
-    if(matches.length===1)found=matches[0];
-   }
+   const found=loginAccount(email,slug);
    const passwordValid=found?.password_hash?await verifyPassword(password,found.password_hash):(await dummyPasswordVerification(password),false),locked=found?.locked_until!==null&&found?.locked_until!==undefined&&found.locked_until>at;
    if(!found||found.tenant_status!=='active'||found.status!=='active'||locked||!passwordValid){
     // Nothing was writing a failed login. `identity.login_failed` is registered and is even the one
@@ -178,25 +194,23 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     if(tenantId)await httpAudit(request,tenantId as TenantId,'auth.login_failed',found?.id??null,found?.id??null,{email,reason:!found?'unknown_user':found.tenant_status!=='active'?'inactive_tenant':found.status!=='active'?'inactive_user':locked?'locked':'bad_password'});
     throw new IdentityError('INVALID_CREDENTIALS','Invalid email or password');
    }
-   if(found.email_verified_at===null)throw new IdentityError('EMAIL_NOT_VERIFIED','Email verification is required');
-   const assignedRole=roleForUser.get(found.tenant_id as TenantId,found.id)?.key;
-   if(!assignedRole)throw new IdentityError('INVALID_CREDENTIALS','Invalid email or password');
-   if(found.totp_enabled_at!==null){
-    const challenge={id:randomUUID(),userId:found.id,tenantId:found.tenant_id,expiresAt:at+300_000},scope=forTenant({tenantId:found.tenant_id as TenantId});
-    db.transaction(()=>{
-     // Keep one live credential per account. Besides bounding durable state, replacing the prior row
-     // means a ticket copied from an earlier password submission stops working as soon as the user
-     // starts a new challenge.
-     scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?'),found.id);
-     scope.run(db.prepare<[TenantId,string,string,number,number]>('INSERT INTO mfa_login_challenges(tenant_id,user_id,id,created_at,expires_at) VALUES(?,?,?,?,?)'),found.id,challenge.id,at,challenge.expiresAt);
-     httpAudit(request,found.tenant_id as TenantId,'auth.mfa_challenge_issued',found.id,null,{});
-    }).immediate();
-    return{body:{user:{id:found.id,email:found.email,displayName:found.display_name},mfaRequired:true,mfaTicket:mfaTicket(challenge,options.jwtSecret)},headers:noStore};
-   }
-   const created=createSession(db,{userId:found.id,sessionId:randomUUID(),tenantId:found.tenant_id,role:assignedRole,authMethods:['password'],mfa:true,sessionVersion:1,authMethod:'password',jwtSecret:options.jwtSecret,now:at});
-   db.prepare('UPDATE users SET failed_login_count=0,locked_until=NULL,last_login_at=?,updated_at=? WHERE tenant_id=? AND id=?').run(at,at,found.tenant_id,found.id);
-   await httpAudit(request,found.tenant_id as TenantId,'auth.login_succeeded',found.id,created.id,{mfaRequired:found.totp_enabled_at!==null});
-   return {body:{user:{id:found.id,email:found.email,displayName:found.display_name},mfaRequired:found.totp_enabled_at!==null,expiresAt:created.accessExpiresAt},headers:{...noStore,'Set-Cookie':[cookie('session',created.accessToken,600),cookie('refresh',created.refreshToken,2_592_000)].join(', ')}};
+   return db.transaction(():RouteResult=>{
+    // Resolve the same sign-in again under the lock, including email ambiguity across tenants.
+    const at=clock(),current=loginAccount(email,slug);
+    if(!current||current.id!==found.id||current.tenant_id!==found.tenant_id||current.password_hash!==found.password_hash||
+       current.status!=='active'||current.tenant_status!=='active'||(current.locked_until!==null&&current.locked_until>at))
+      throw new IdentityError('INVALID_CREDENTIALS','Invalid email or password');
+    if(current.email_verified_at===null)throw new IdentityError('EMAIL_NOT_VERIFIED','Email verification is required');
+    const tenantId=current.tenant_id as TenantId,role=roleForUser.get(tenantId,current.id)?.key;
+    if(!role)throw new IdentityError('INVALID_CREDENTIALS','Invalid email or password');
+    if(current.totp_enabled_at===null)return completeLogin(request,current,role,at,'password');
+    const challenge={id:randomUUID(),userId:current.id,tenantId,expiresAt:at+300_000},scope=forTenant({tenantId});
+    // A new password submission replaces the previous challenge.
+    scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?'),current.id);
+    scope.run(db.prepare<[TenantId,string,string,number,number]>('INSERT INTO mfa_login_challenges(tenant_id,user_id,id,created_at,expires_at) VALUES(?,?,?,?,?)'),current.id,challenge.id,at,challenge.expiresAt);
+    httpAudit(request,tenantId,'auth.mfa_challenge_issued',current.id,null,{});
+    return{body:{user:{id:current.id,email:current.email,displayName:current.display_name},mfaRequired:true,mfaTicket:mfaTicket(challenge,options.jwtSecret)},headers:noStore};
+   }).immediate();
   }
   // Access tokens live 600 seconds and `rotateRefresh` had no caller, so every session silently
   // died ten minutes in with a valid refresh cookie sitting
@@ -236,11 +250,20 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
   if(operation==='identity.updateMe'){const t=tenant(request),name=normalizeBounded(text(input.displayName,'displayName'),'NFC').slice(0,200);forTenant({tenantId:t.principal.tenantId}).run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET display_name=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,name,at,t.principal.userId);return{body:{id:t.principal.userId,displayName:name}};}
   if(operation==='identity.sessions'){const t=tenant(request),rows=forTenant({tenantId:t.principal.tenantId}).all(db.prepare<[TenantId,string],SessionListRow>('SELECT id,auth_method,created_at,last_seen_at,expires_at,revoked_at,user_agent FROM sessions WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC'),t.principal.userId);return{body:{items:rows.map(r=>({...r,current:r.id===t.principal.sessionId}))}};}
   if(operation==='identity.revokeSession'){const t=tenant(request),id=text(request.params.id,'id');const owned=forTenant({tenantId:t.principal.tenantId}).get(db.prepare<[TenantId,string,string],{id:string}>('SELECT id FROM sessions WHERE tenant_id=? AND id=? AND user_id=?'),id,t.principal.userId);if(!owned)throw new IdentityError('NOT_FOUND','Session not found');revokeSession(db,t.principal.tenantId,id,'user_revoked');await httpAudit(request,t.principal.tenantId,'auth.session_revoked',t.principal.userId,id,{});return{status:204};}
-  if(operation==='identity.revokeOthers'){const t=tenant(request);const revoked=revokeOtherSessions(forTenant({tenantId:t.principal.tenantId}),t.principal.userId,t.principal.sessionId,at,'revoke_others');await httpAudit(request,t.principal.tenantId,'auth.sessions_revoked',t.principal.userId,null,{count:revoked});return{body:{revoked}};}
+  if(operation==='identity.revokeOthers'){
+   const {principal:p,db:scope}=tenant(request);
+   return db.transaction(()=>{
+    const at=requireLiveSession(p);
+    const revoked=revokeOtherSessions(scope,p.userId,p.sessionId,at,'revoke_others');
+    httpAudit(request,p.tenantId,'auth.sessions_revoked',p.userId,null,{count:revoked},p.sessionId);
+    return {body:{revoked}};
+   }).immediate();
+  }
   if(operation==='identity.mfaSetup'){
    const t=tenant(request),scope=forTenant({tenantId:t.principal.tenantId});
    const issuer=(scope.get(db.prepare<[TenantId],{brand_name:string|null}>('SELECT brand_name FROM tenant_settings WHERE tenant_id=?'))?.brand_name?.trim()||PRODUCT_NAME).slice(0,200),secret=generateTotpSecret(),encrypted=encryptSecret(secret,options.encryptionKey);
    const u=db.transaction(()=>{
+    const at=requireLiveSession(t.principal);
     const found=scope.get(userById,t.principal.userId);if(!found)throw new IdentityError('NOT_FOUND','User not found');
     if(found.totp_enabled_at!==null&&!hasRecentMfa(t.principal.tenantId,t.principal.userId,t.principal.sessionId,at))throw new IdentityError('MFA_REQUIRED','Recent MFA verification is required to replace an authenticator');
     scope.run(db.prepare('INSERT INTO mfa_enrollments(tenant_id,user_id,secret_ciphertext,issuer,created_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(tenant_id,user_id) DO UPDATE SET secret_ciphertext=excluded.secret_ciphertext,issuer=excluded.issuer,created_at=excluded.created_at,expires_at=excluded.expires_at') as Database.Statement<[TenantId,...unknown[]]>,t.principal.userId,`${encrypted.keyId}:${encrypted.ciphertext}`,issuer,at,at+MFA_ENROLLMENT_TTL_MS);
@@ -251,6 +274,7 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
   if(operation==='identity.mfaVerify'){
    const t=tenant(request),scope=forTenant({tenantId:t.principal.tenantId}),code=text(input.code,'code');
    const codes=db.transaction(()=>{
+    const at=requireLiveSession(t.principal);
     const enrollment=scope.get(db.prepare<[TenantId,string],MfaEnrollmentRow>('SELECT secret_ciphertext,issuer,expires_at FROM mfa_enrollments WHERE tenant_id=? AND user_id=?'),t.principal.userId);
     if(!enrollment)throw new IdentityError('MFA_INVALID','MFA enrollment not found or expired');
     if(enrollment.expires_at<=at){scope.run(db.prepare<[TenantId,string,number]>('DELETE FROM mfa_enrollments WHERE tenant_id=? AND user_id=? AND expires_at<=?'),t.principal.userId,at);return null;}
@@ -267,14 +291,15 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     const sessionsRevoked=revokeOtherSessions(scope,t.principal.userId,t.principal.sessionId,at,'mfa_enrolled');
     revokeMfaKeys(request,'mfa_enrolled');
     httpAudit(request,t.principal.tenantId,'auth.mfa_enabled',t.principal.userId,t.principal.userId,{sessionsRevoked});
-    return generated;
+    return {recoveryCodes:generated,enabledAt:at};
    }).immediate();
    if(!codes)throw new IdentityError('MFA_INVALID','MFA enrollment not found or expired');
-   return{headers:noStore,body:{recoveryCodes:codes,enabledAt:at}};
+   return{headers:noStore,body:codes};
   }
   if(operation==='identity.mfaDelete'){
    const t=tenant(request),scope=forTenant({tenantId:t.principal.tenantId});
    db.transaction(()=>{
+    const at=requireLiveSession(t.principal);
     if(!hasRecentMfa(t.principal.tenantId,t.principal.userId,t.principal.sessionId,at))throw new IdentityError('MFA_REQUIRED','Recent MFA verification is required');
     if(scope.run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET totp_secret_ciphertext=NULL,totp_enabled_at=NULL,totp_issuer_used=NULL,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,at,t.principal.userId).changes!==1)throw new IdentityError('NOT_FOUND','User not found');
     scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_enrollments WHERE tenant_id=? AND user_id=?'),t.principal.userId);
@@ -291,10 +316,12 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
    if(!u?.password_hash||!await verifyPassword(text(input.currentPassword,'currentPassword'),u.password_hash))throw new IdentityError('INVALID_CREDENTIALS','Current password is invalid');
    const currentHash=u.password_hash,hash=await hashPassword(text(input.newPassword,'newPassword'));
    const revoked=db.transaction(()=>{
+    const at=requireLiveSession(t.principal);
     const scope=forTenant({tenantId:t.principal.tenantId});
     // Require the verified hash to still match so a concurrent change verified against the same
     // current password cannot overwrite the newly committed password.
     if(scope.run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET password_hash=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND password_hash=?') as Database.Statement<[TenantId,...unknown[]]>,hash,at,t.principal.userId,currentHash).changes!==1)throw new IdentityError('INVALID_CREDENTIALS','Current password is invalid');
+    scope.run(db.prepare<[TenantId,string]>('DELETE FROM mfa_login_challenges WHERE tenant_id=? AND user_id=?'),t.principal.userId);
     const sessionsRevoked=revokeOtherSessions(scope,t.principal.userId,t.principal.sessionId,at,'password_changed');
     httpAudit(request,t.principal.tenantId,'auth.password_changed',t.principal.userId,t.principal.userId,{sessionsRevoked},t.principal.sessionId);
     return sessionsRevoked;
