@@ -72,13 +72,15 @@ export function resolvePrincipal(cookie:string|undefined):RequestPrincipal|null 
 // The service's own vocabulary is `auth.*`; the audit registry's is `identity.*`. Map them
 // explicitly — an unmapped action is logged loudly rather than silently mislabelled, because the
 // registry rejects unknown names and throwing here would take the login path down with it.
-const IDENTITY_ACTIONS=new Map<string,{action:AuditAction;target:'session'|'user';outcome?:'failure'}>([
+const IDENTITY_ACTIONS=new Map<string,{action:AuditAction;target:'session'|'user'|'gateway_key'|'registration';outcome?:'failure'}>([
+  ['auth.registration_submitted',{action:'identity.registration_submitted',target:'registration'}],
   ['auth.login_succeeded',{action:'identity.login_succeeded',target:'session'}],
   ['auth.login_failed',{action:'identity.login_failed',target:'user',outcome:'failure'}],
   ['auth.logout',{action:'identity.logout_completed',target:'session'}],
   ['auth.mfa_challenge_issued',{action:'identity.mfa_challenged',target:'user'}],
   ['auth.mfa_enabled',{action:'identity.mfa_enrolled',target:'user'}],
   ['auth.mfa_disabled',{action:'identity.mfa_disabled',target:'user'}],
+  ['auth.gateway_key_revoked',{action:'identity.gateway_key_revoked',target:'gateway_key'}],
   ['auth.session_revoked',{action:'identity.session_revoked',target:'session'}],
   ['auth.sessions_revoked',{action:'identity.sessions_revoked_all',target:'session'}],
   ['auth.password_changed',{action:'identity.password_changed',target:'user'}],
@@ -93,7 +95,11 @@ export function createIdentityAuditAdapter(productAudit:Pick<AuditService,'appen
     const suppliedAction=input.action.toLowerCase().replace(/[^a-z0-9_.-]/g,'_').slice(0,96)||'unknown';
     productAudit.append({tenantId:input.tenantId,action:'system.unknown_action_rejected',actor:{type:input.actorUserId?'user':'anonymous',id:input.actorUserId,sessionId:input.actorSessionId,ip:input.clientIp,userAgent:input.userAgent,authMethod:null},target:{type:'none',id:null},outcome:'failure',context:{requestId,traceId:null,source:'http'},metadata:{suppliedAction,source:'integration-services.IDENTITY_ACTIONS'}});
   }
-  productAudit.append({tenantId:input.tenantId,action:mapped?.action??'identity.session_created',actor:{type:input.actorUserId?'user':'anonymous',id:input.actorUserId,sessionId:input.actorSessionId,ip:input.clientIp,userAgent:input.userAgent,authMethod:null},target:{type:mapped?.target??'session',id:input.targetId??(mapped?.target==='user'?input.actorUserId:null)},outcome:mapped?.outcome??'success',context:{requestId,traceId:null,source:'http'},metadata:{identityAction:input.action,...input.metadata}});
+  productAudit.append({tenantId:input.tenantId,action:mapped?.action??'identity.session_created',
+    actor:{type:input.actorUserId?'user':'anonymous',id:input.actorUserId,sessionId:input.actorSessionId,ip:input.clientIp,userAgent:input.userAgent,authMethod:null},
+    target:{type:mapped?.target??'session',id:input.targetId??(mapped?.target==='user'?input.actorUserId:null)},
+    subjectUserId:mapped?.target==='gateway_key'?input.actorUserId:null,
+    outcome:mapped?.outcome??'success',context:{requestId,traceId:null,source:'http'},metadata:{identityAction:input.action,...input.metadata}});
 }}}
 const identity=createIdentityService({database:db,jwtSecret:config.jwtSecret,
   encryptionKey:{id:'identity-v1',key:key('identity')},recoveryPepper:key('recovery').toString('hex'),

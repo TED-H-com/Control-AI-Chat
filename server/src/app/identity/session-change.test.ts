@@ -107,7 +107,12 @@ async function fixture(mfa = false, failAuditAction: string | null = null) {
   };
   const sessions = () => db.prepare('SELECT id,revoked_at,revoke_reason FROM sessions WHERE tenant_id=? AND user_id=? ORDER BY id').all(tenantId, userId);
 
-  return { db, now, tenantId, userId, a, b, priorRevoked, identity, events, privateRequest, publicRequest, refreshRequest, enableMfa, sessions };
+  const keys=()=>db.prepare('SELECT id FROM gateway_keys WHERE tenant_id=? AND user_id=? ORDER BY id').pluck().all(tenantId,userId);
+  const issueKeys=()=>{
+    for(const grant of ['first','second'])db.prepare('INSERT INTO gateway_keys VALUES(?,?,?,?,?,?)').run(randomUUID(),tenantId,userId,grant,randomUUID(),now);
+    return keys();
+  };
+  return { db, now, tenantId, userId, a, b, priorRevoked, identity, events, privateRequest, publicRequest, refreshRequest, enableMfa, sessions, keys, issueKeys };
 }
 
 for (const item of [
@@ -119,6 +124,7 @@ for (const item of [
   test(`${item.name} revokes other sessions but keeps the current session`, async () => {
     const f = await fixture(item.operation === 'identity.mfaDelete' || item.name === 'MFA replacement');
     try {
+      const keys=f.issueKeys();
       let body: unknown = { currentPassword, newPassword };
       if (item.operation === 'identity.mfaVerify') {
         if (item.name === 'MFA replacement') f.enableMfa();
@@ -129,7 +135,18 @@ for (const item of [
         body = {};
       }
       assert.equal(authorizeAccess(f.db, f.b.accessToken, jwtSecret).sid, f.b.id);
+      assert.deepEqual(f.keys(),keys);
       const result = await f.identity.execute(item.operation, f.privateRequest(body));
+      if(item.operation!=='auth.passwordChange'){
+        assert.deepEqual(f.keys(),[]);
+        const revoked=f.events.filter(e=>e.action==='auth.gateway_key_revoked');
+        assert.deepEqual(revoked.map(e=>e.targetId).sort(),keys);
+        for(const event of revoked){
+          assert.equal(event.actorUserId,f.userId);
+          assert.equal(event.actorSessionId,f.a.id);
+          assert.deepEqual(event.metadata,{reason:item.reason});
+        }
+      }
       assert.throws(() => authorizeAccess(f.db, f.b.accessToken, jwtSecret), /revoked or expired/u, 'the other access token must be refused');
       assert.deepEqual(
         f.db.prepare('SELECT revoked_at,revoke_reason FROM sessions WHERE tenant_id=? AND id=?').get(f.tenantId, f.b.id),
@@ -155,7 +172,7 @@ for (const item of [
 test('wrong password and TOTP code leave credentials and sessions unchanged', async () => {
   const f = await fixture();
   try {
-    const before = f.sessions();
+    const before = f.sessions(),keys=f.issueKeys();
     const userBefore = f.db.prepare('SELECT password_hash,totp_enabled_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.userId);
     await assert.rejects(
       f.identity.execute('auth.passwordChange', f.privateRequest({ currentPassword: 'incorrect password', newPassword })),
@@ -170,6 +187,7 @@ test('wrong password and TOTP code leave credentials and sessions unchanged', as
     assert.deepEqual(f.db.prepare('SELECT * FROM mfa_enrollments WHERE tenant_id=? AND user_id=?').get(f.tenantId, f.userId), enrollmentBefore);
     assert.deepEqual(f.db.prepare('SELECT password_hash,totp_enabled_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.userId), userBefore);
     assert.deepEqual(f.sessions(), before);
+    assert.deepEqual(f.keys(),keys);
     assert.equal(authorizeAccess(f.db, f.a.accessToken, jwtSecret).sid, f.a.id);
     assert.equal(authorizeAccess(f.db, f.b.accessToken, jwtSecret).sid, f.b.id);
   } finally {
@@ -181,9 +199,10 @@ test('MFA removal rolls back session revocation if auditing fails', async () => 
   const f = await fixture(true, 'auth.mfa_disabled');
   try {
     f.enableMfa();
-    const before = f.sessions();
+    const before = f.sessions(),keys=f.issueKeys();
     const userBefore = f.db.prepare('SELECT totp_secret_ciphertext,totp_enabled_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.userId);
     await assert.rejects(f.identity.execute('identity.mfaDelete', f.privateRequest({})), /audit unavailable/u);
+    assert.deepEqual(f.keys(),keys);
     assert.deepEqual(f.sessions(), before);
     assert.deepEqual(f.db.prepare('SELECT totp_secret_ciphertext,totp_enabled_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.userId), userBefore);
     assert.equal(authorizeAccess(f.db, f.b.accessToken, jwtSecret).sid, f.b.id);

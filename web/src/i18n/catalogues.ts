@@ -1,6 +1,7 @@
 import type { CatalogueShape } from './types.js';
 import { PRODUCT_NAME } from '../../../server/src/shared/brand.js';
-import {auditValueLocales,releaseErrorLocales} from './locales/server-values.js';
+import {auditValueLocales} from './locales/audit-actions.js';
+import {releaseErrorLocales} from './locales/server-values.js';
 
 const enChat = {
   nav:{primary:'Primary navigation',newChat:'New chat',search:'Search',projects:'Projects',skills:'Skills',settings:'Settings',adminConsole:'Admin console',workspace:'Workspace',conversations:'Conversations',pinned:'Pinned',recent:'Recent',noConversations:'No conversations yet'},

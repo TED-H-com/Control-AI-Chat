@@ -146,8 +146,8 @@ export AI_GATEWAY_CONFIG='{"adminTenants":["TENANT"],"upstreams":[{"tenantId":"T
 - A grant binds a user to model IDs. `modules` defaults to `["models","chat"]`.
   A grant keeps a model that is disabled later. Calls to that model are refused
   until it is enabled again, and other settings can still be saved.
-  Add `files` or `tools` explicitly. Set `blocked` to suspend all keys for a grant.
-  A suspended key works again when unblocked. Revoke it for permanent removal.
+  Add `files` or `tools` explicitly. Setting `blocked` temporarily pauses a grant.
+  Unblocking it restores access for keys that are still valid.
 - `gate` defaults to `enforce`. Browser confirmation and approval actions block program
   calls. `monitor` mode turns tenant interventions into flags. `off` skips tenant rules.
   Both relaxed modes can send sensitive text to a provider. Use relaxed modes only for explicitly approved workloads.
@@ -196,6 +196,16 @@ Choose **Create key** next to the grant. Save the token immediately in the progr
 secret store. Only the digest is stored. Revoke unused keys in Settings. Each user
 can hold up to 20 keys. The browser management endpoints use session authentication
 at `/api/v1/gateway/keys` with GET, POST and DELETE by ID.
+
+Suspending, deactivating or deprovisioning an account permanently revokes all its
+program keys. Enabling, disabling, resetting or re-enrolling MFA does the same.
+Starting setup without completing verification leaves keys in place. Reactivating
+the account never restores revoked keys. Create replacements and update each
+program's secret store before resuming requests.
+
+The audit log records key creation, each revocation and gateway settings saved
+through the management API. Key events identify the key by ID and omit the token
+and its digest.
 
 ```sh
 # Set BASE to the application origin and PROGRAM_KEY to the issued token.

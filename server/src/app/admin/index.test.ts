@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {join} from 'node:path';
+import {config} from '../../config.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import Database from 'better-sqlite3';
@@ -153,6 +156,8 @@ test('brand icon upload trusts image bytes, refuses SVG and ZIP, and enforces 51
   const f=fixture(),png=Buffer.alloc(24);Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex').copy(png);
   const upload=(bytes:Uint8Array,name:string,type:string)=>f.adapter.execute('admin.settings.icon',f.request({file:{name,type,arrayBuffer:async()=>bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength)}}));
   const accepted=await upload(png,'renamed.svg','image/svg+xml');assert.equal(accepted.status,201);assert.equal((accepted.body as {mimeType:string}).mimeType,'image/png');
+  assert.ok(existsSync(join(config.uploadDir,f.tenantId,'branding',(accepted.body as {sha256:string}).sha256)));
+  assert.deepEqual(f.events,['admin.tenant_setting_changed']);
   const svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>');const svgResult=await upload(svg,'icon.png','image/png');assert.equal(svgResult.status,422);assert.match(String((svgResult.body as {error:{message:string}}).error.message),/scripts and external references/);assert.equal((svgResult.body as {error:{details:{reason:string}}}).error.details.reason,'icon_svg_refused');
   const large=Buffer.alloc(2*1024*1024);png.copy(large);assert.equal((await upload(large,'large.png','image/png')).status,413);
   const zip=Buffer.from('504b030414000000','hex');assert.equal((await upload(zip,'lie.png','image/png')).status,422);f.database.close();
