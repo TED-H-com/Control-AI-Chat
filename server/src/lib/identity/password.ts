@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../unicode.js';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
 import { IdentityError } from './types.js';
@@ -9,8 +10,8 @@ let bcrypt: BcryptModule | undefined;
 try { bcrypt = require('bcryptjs') as BcryptModule; } catch { /* reported when hashing is requested */ }
 
 const COMMON = new Set(['password','password123','123456789012','qwertyuiop12','letmein123456','admin12345678']);
-export function normalizeEmail(value:string): string { return value.normalize('NFC').trim().toLocaleLowerCase('en-US'); }
-export function normalizePassword(value:string): string { return value.normalize('NFC'); }
+export function normalizeEmail(value:string): string { return normalizeBounded(value,'NFC').trim().toLocaleLowerCase('en-US'); }
+export function normalizePassword(value:string): string { return normalizeBounded(value,'NFC'); }
 export function validatePassword(value:string, minimum=12): readonly string[] {
   const password=normalizePassword(value); const length=[...password].length; const failures:string[]=[];
   if (!Number.isInteger(minimum) || minimum < 12 || minimum > 128) throw new RangeError('minimum must be from 12 to 128');

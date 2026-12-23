@@ -1761,3 +1761,8 @@
     display: block;
   }
 }
+
+.gateway-editor fieldset { min-width: 0; margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-2); overflow-wrap: anywhere; }
+.gateway-editor label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.gateway-editor :is(input,select) { min-width: 0; max-width: 100%; }
+.gateway-editor button { margin: 4px; }

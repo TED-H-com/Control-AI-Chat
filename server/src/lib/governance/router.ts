@@ -173,6 +173,7 @@ interface CandidateRow {
 interface StatusRow {tenant_status:string;user_status:string}
 
 export interface LoadRoutingCandidatesInput {
+  readonly pool?:Pick<import('../http/tenant.js').TenantContext,'pool'>['pool'];
   readonly tenantId:string;readonly userId:string;readonly inputTokens:number;readonly outputTokens:number;readonly cachedInputTokens?:number;
   readonly now:number;
 }
@@ -200,7 +201,7 @@ export function loadRoutingCandidates(database:Database.Database,input:LoadRouti
     WHERE member.tenant_id=? AND member.user_id=? ORDER BY m.id`).all(input.tenantId,input.userId);
   return rows.map(row=>{
     const capabilities=JSON.parse(row.capabilities_json) as unknown,caps=Array.isArray(capabilities)?capabilities.filter((value):value is string=>typeof value==='string'):[];
-    const providerConfigured=row.credential_source==='encrypted'&&Boolean(row.credential_ciphertext);
+    const providerConfigured=input.pool?input.pool.accepts(row.tenant_model_id,row.provider_key):row.credential_source==='encrypted'&&Boolean(row.credential_ciphertext);
     const estimate=estimateModelCostMicrousd({inputTokens:input.inputTokens,outputTokens:Math.min(input.outputTokens,row.max_output_tokens),cachedInputTokens:input.cachedInputTokens??0,
       inputMicrousdPerMillion:row.input_price,outputMicrousdPerMillion:row.output_price,cachedInputMicrousdPerMillion:row.cached_input_price});
     return {tenantModelId:row.tenant_model_id,platformModelVersionId:row.platform_model_version_id,provider:row.provider_key,providerModel:row.model_key,

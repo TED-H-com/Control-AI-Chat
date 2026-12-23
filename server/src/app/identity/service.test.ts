@@ -126,7 +126,7 @@ test('MFA enrollment stays pending until verified, remains tenant-isolated, and 
  await identity.execute('auth.logout',privateRequest({}));
 
  assert.deepEqual(inputs.map(input=>input.action),['auth.login_succeeded','auth.login_failed','auth.password_changed','auth.login_succeeded','auth.login_succeeded','auth.mfa_enabled','auth.mfa_challenge_issued','auth.mfa_challenge_issued','auth.login_failed','auth.login_succeeded','auth.mfa_challenge_issued','auth.login_failed','auth.login_succeeded','auth.mfa_disabled','auth.session_revoked','auth.sessions_revoked','auth.logout']);
- assert.deepEqual(inputs.find(input=>input.action==='auth.mfa_enabled')?.metadata,{});
+ assert.deepEqual(inputs.find(input=>input.action==='auth.mfa_enabled')?.metadata,{sessionsRevoked:2});
  assert.doesNotMatch(JSON.stringify(inputs),new RegExp(recoveryCodeDigest(recoveryCodes[0]!,'pepper'),'u'),'recovery-code digests are authentication data, not audit metadata');
  for(const input of inputs)assert.deepEqual({clientIp:input.clientIp,userAgent:input.userAgent,requestId:input.requestId},{clientIp,userAgent,requestId},`${input.action} lost its HTTP attribution`);
  db.close();
@@ -247,6 +247,11 @@ test('consumed, expired, superseded, and suspended credential links have one gen
  const consumedUser=addUser('consumed','active'),consumed=issueCredentialLinkInTransaction(db,{tenantId:tenant,userId:consumedUser,purpose:'reset',issuedByUserId:null,lifetimeMs:ADMIN_RESET_LINK_TTL_MS,appOrigin:'https://app.test',now:at-1});
  await identity.execute('auth.passwordReset',makeRequest(consumed.token));const consumedBefore=db.prepare('SELECT password_hash,status,email_verified_at FROM users WHERE tenant_id=? AND id=?').get(tenant,consumedUser);
  await assert.rejects(identity.execute('auth.passwordReset',makeRequest(consumed.token)),dead);assert.deepEqual(db.prepare('SELECT password_hash,status,email_verified_at FROM users WHERE tenant_id=? AND id=?').get(tenant,consumedUser),consumedBefore);
+ const lateUser=addUser('late','invited'),late=issueCredentialLinkInTransaction(db,{tenantId:tenant,userId:lateUser,purpose:'setup',issuedByUserId:null,lifetimeMs:10,appOrigin:'https://app.test',now:at});
+ let reads=0;
+ const advancing=createIdentityService({database:db,jwtSecret:'j'.repeat(32),encryptionKey:{id:'test',key:Buffer.alloc(32,1)},recoveryPepper:'pepper',appOrigin:'https://app.test',now:()=>reads++===0?at:at+10,audit:{append(){}}});
+ await assert.rejects(advancing.execute('auth.passwordReset',makeRequest(late.token)),dead);
+ assert.equal(db.prepare('SELECT status FROM users WHERE id=?').pluck().get(lateUser),'invited');
  const expiredUser=addUser('expired','active'),expired=issueCredentialLinkInTransaction(db,{tenantId:tenant,userId:expiredUser,purpose:'reset',issuedByUserId:null,lifetimeMs:1,appOrigin:'https://app.test',now:at-2}),expiredBefore=db.prepare('SELECT password_hash,failed_login_count,locked_until FROM users WHERE tenant_id=? AND id=?').get(tenant,expiredUser);
  await assert.rejects(identity.execute('auth.passwordReset',makeRequest(expired.token)),dead);assert.deepEqual(db.prepare('SELECT password_hash,failed_login_count,locked_until FROM users WHERE tenant_id=? AND id=?').get(tenant,expiredUser),expiredBefore);
  const supersededUser=addUser('superseded','active'),first=issueCredentialLinkInTransaction(db,{tenantId:tenant,userId:supersededUser,purpose:'reset',issuedByUserId:null,lifetimeMs:ADMIN_RESET_LINK_TTL_MS,appOrigin:'https://app.test',now:at-2});issueCredentialLinkInTransaction(db,{tenantId:tenant,userId:supersededUser,purpose:'reset',issuedByUserId:null,lifetimeMs:ADMIN_RESET_LINK_TTL_MS,appOrigin:'https://app.test',now:at-1});const supersededBefore=db.prepare('SELECT password_hash,failed_login_count,locked_until FROM users WHERE tenant_id=? AND id=?').get(tenant,supersededUser);

@@ -178,3 +178,35 @@ test("reasoning effort reaches each provider's supported request field", async (
   }
   assert.deepEqual(JSON.parse(sent).reasoning, { effort: "high", summary: "auto" });
 });
+
+test('Gemini calls retain distinct identities across chunks and turns',async t=>{
+  const {createGeminiProvider}=await import('./gemini.js');
+  const call={content:{parts:[{functionCall:{name:'look_up',args:{}}}]}};
+  const sse=[call,{...call,finishReason:'STOP'}].map(item=>'data: '+JSON.stringify({candidates:[item]})+'\n\n').join('');
+  t.mock.method(globalThis,'fetch',async()=>new Response(sse,{headers:{'Content-Type':'text/event-stream'}}));
+  const ids:string[]=[];
+  for(let turn=0;turn<2;turn++){
+    const indexes:number[]=[];
+    const provider=createGeminiProvider('fixture-local');
+    for await(const event of provider.stream({...request(),provider:'google',protocol:'google_generate_content'})){
+      if(event.type==='tool_call_start'){ids.push(event.callId);indexes.push(event.index)}
+    }
+    assert.deepEqual(indexes,[0,1]);
+  }
+  assert.equal(new Set(ids).size,4);
+});
+
+test('Gemini thinking tokens count as output and are priced once',async t=>{
+  const {createGeminiProvider}=await import('./gemini.js'),{quoteCost}=await import('./metering.js');
+  const usageMetadata={promptTokenCount:100,candidatesTokenCount:20,thoughtsTokenCount:1000};
+  const sse='data: '+JSON.stringify({usageMetadata,candidates:[{finishReason:'STOP'}]})+'\n\n';
+  t.mock.method(globalThis,'fetch',async()=>new Response(sse,{headers:{'Content-Type':'text/event-stream'}}));
+  let measured;
+  for await(const event of createGeminiProvider('fixture-local').stream({...request(),provider:'google',protocol:'google_generate_content'})){
+    if(event.type==='usage')measured=event.usage;
+  }
+  assert.ok(measured);
+  assert.deepEqual([measured.inputTokens,measured.outputTokens,measured.reasoningTokens,measured.totalTokens],[100,1020,1000,1120]);
+  const price={id:'price-1',inputMicrosPerMillion:2_000_000,outputMicrosPerMillion:8_000_000,reasoningMicrosPerMillion:8_000_000,cacheReadMicrosPerMillion:0,cacheWriteMicrosPerMillion:0,toolMicrosPerCall:0};
+  assert.equal(quoteCost(measured,price).totalMicros,100*2+1020*8);
+});

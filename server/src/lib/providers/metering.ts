@@ -56,7 +56,8 @@ export function estimateUsage(request: ChatRequest, outputText: string): Usage {
   const inputText=request.messages.flatMap(message=>message.content)
     .filter((part):part is Extract<(typeof request.messages)[number]['content'][number],{type:'text'}>=>part.type==='text')
     .map(part=>part.text).join('');
-  return usage(estimateUtf8Tokens(inputText),estimateUtf8Tokens(outputText), {
+  const definitions=request.tools?.length?JSON.stringify(request.tools):'';
+  return usage(estimateUtf8Tokens(inputText+definitions),estimateUtf8Tokens(outputText), {
     estimated: true,
     source: "local_estimate",
   });

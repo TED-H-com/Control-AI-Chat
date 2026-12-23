@@ -1,3 +1,5 @@
+import { mountGateway } from './routes/gateway.js';
+import { principal } from './integration-services.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono } from 'hono';
@@ -8,7 +10,7 @@ import type { AppVariables } from './lib/http/index.js';
 import { handleRequestError } from './lib/http/errors.js';
 import { forTenant } from './lib/db.js';
 import { createV1Routes } from './routes/index.js';
-import { approvalReleaseWorker, audit, deploymentBlobs, resolvePrincipal, retentionPolicy, services } from './integration-services.js';
+import { approvalReleaseWorker, audit, auditExportDirectory, deploymentBlobs, resolvePrincipal, retentionPolicy, services } from './integration-services.js';
 import { securityHeaders, requestSizeLimit, apiV1Authentication, apiV1CsrfProtection, governanceRateLimit, publicLoginRateLimit, DEFAULT_UPLOAD_LIMIT } from './lib/middleware/index.js';
 import { staticSurfaces } from './lib/static/index.js';
 import { RateLimiter } from './lib/governance/rateLimit.js';
@@ -44,7 +46,7 @@ app.use('/api/v1/auth/password/reset',publicLoginRateLimit({path:'/api/v1/auth/p
 // not explain — and DEFAULT_UPLOAD_LIMIT, which exists for exactly this, was unused. It stays scoped
 // to the one multipart route; every JSON body keeps the 1 MiB default.
 const jsonLimit=requestSizeLimit(),uploadLimit=requestSizeLimit({maxBytes:DEFAULT_UPLOAD_LIMIT});
-app.use('/api/*',(c,next)=>(c.req.method==='POST'&&c.req.path==='/api/v1/files'?uploadLimit:jsonLimit)(c,next));
+app.use('/api/*',(c,next)=>(c.req.method==='POST'&&(c.req.path==='/api/v1/files'||c.req.path==='/api/gateway/v1/files')?uploadLimit:jsonLimit)(c,next));
 app.get('/api/health',(c) => {
   const database = statements.health.get()?.ok === 1 ? 'ok' : 'error';
   return c.json({status:database === 'ok' ? 'ok' : 'degraded',version:APP_VERSION,
@@ -58,6 +60,11 @@ const allowedOrigins=new Set([config.appOrigin.toLowerCase(),...(config.nodeEnv=
 app.use('/api/v1/*',apiV1CsrfProtection({allowedOrigins}));
 // MOUNT: tenant chat, project, skill, and file routes
 // MOUNT: gate, governance, audit, and admin routes
+const gatewayConfig=process.env.AI_GATEWAY_CONFIG;
+function readGatewayConfig(raw:string){
+  try{return JSON.parse(raw)}catch{throw new Error('Invalid AI_GATEWAY_CONFIG JSON')}
+}
+mountGateway(app,{db,files:services,chat:services.chat,principal,forTenant,config:gatewayConfig?readGatewayConfig(gatewayConfig):{grants:[]}});
 app.route('/api/v1',createV1Routes(services));
 
 const webRoot = resolve(process.cwd(),'../web/dist');
@@ -65,7 +72,7 @@ app.use('*',staticSurfaces({appRoot:webRoot}));
 
 // Revocation commits before its directory is removed, so a crash cannot leave a credential
 // routable. The revoked rows are a durable cleanup queue and are drained before this process serves.
-const auditWorkers=startAuditWorkers({database:db,audit,retentionPolicy,blobStore:deploymentBlobs,retentionEnforcementEnabled:config.retentionEnforcementEnabled,logger:console});
+const auditWorkers=startAuditWorkers({database:db,exportDirectory:auditExportDirectory,audit,retentionPolicy,blobStore:deploymentBlobs,retentionEnforcementEnabled:config.retentionEnforcementEnabled,logger:console});
 
 const server = serve({fetch:app.fetch,hostname:config.host,port:config.port},info => {
   console.log(`${PRODUCT_NAME} listening on http://${info.address}:${info.port}`);

@@ -78,3 +78,17 @@ test('full-text search is tenant-scoped, prefix-aware, literal, and excludes tra
   assert.throws(()=>search.search(tenant,'owner',{text:Array.from({length:33},(_,i)=>`term${i}`).join(' ')}),/too many terms/);
   db.close();
 });
+
+for(const field of ['prev_hash','event_hash'] as const){
+  test('verification pinpoints the first changed '+field, t=>{
+    const db=fixture(),audit=store(db);
+    t.after(()=>db.close());
+    for(let i=0;i<10;i++)audit.append(input(i));
+    assert.equal(verifyAuditChain(db,tenant).valid,true);
+    db.prepare(`UPDATE audit_events SET ${field}=? WHERE tenant_id=? AND sequence=?`).run('tampered',tenant,5);
+    const result=verifyAuditChain(db,tenant);
+    assert.equal(result.valid,false);
+    assert.equal(result.breakAtSequence,5);
+    assert.equal(result.reason,field+'_mismatch');
+  });
+}

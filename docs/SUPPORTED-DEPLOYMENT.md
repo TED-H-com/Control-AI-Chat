@@ -1,6 +1,6 @@
-# Supported Deployment Standard — v0.1.x
+# Supported Deployment Standard — v1.0.x
 
-This document is the normative deployment baseline for Control AI Chat v0.1.x.
+This document is the normative deployment baseline for Control AI Chat v1.0.x.
 Customer installations, partner-led installations, and support hand-offs MUST conform to it.
 [`DEPLOY.md`](DEPLOY.md) supplies the operating procedure; cloud recipes
 only translate this standard into provider-specific VM steps. If another deployment document is
@@ -11,7 +11,7 @@ installer exit is not, by itself, proof that a deployment is accepted.
 
 ## 1. Supported topology
 
-| Boundary | v0.1.x requirement |
+| Boundary | v1.0.x requirement |
 |---|---|
 | Host | One customer-controlled Linux `amd64` or `arm64` host. Ubuntu Server 24.04 LTS is the reference operating system. Another Linux distribution is conforming only when it meets every requirement and passes every acceptance gate below. |
 | Runtime | Docker Engine with the Docker Compose plugin and OpenSSL. A deployment consists of one application container and Caddy on one Compose host. Dedicated Tunnel mode additionally requires Docker Engine 28.0.0+, Docker Compose 2.24.4+, and Python 3 for merged-model validation. |
@@ -202,7 +202,7 @@ password in a command argument. For release/installer qualification on a disposa
 rejection, and the documented backup/restore path. Neither script replaces the workload-specific
 capacity decision or production off-host backup ownership.
 
-## 9. Explicitly unsupported in v0.1.x
+## 9. Explicitly unsupported in v1.0.x
 
 The following require a different architecture and are not partner-selectable deployment variants:
 
@@ -222,5 +222,5 @@ The following require a different architecture and are not partner-selectable de
 
 Customer-managed front doors may sit in front of the supported VM boundary only as documented in
 [`cloud/front-door.md`](cloud/front-door.md). Exceptions need a reviewed design, test plan, and
-support agreement; they do not become part of the v0.1.x standard merely because one test system
+support agreement; they do not become part of the v1.0.x standard merely because one test system
 appears to start.

@@ -171,7 +171,10 @@ export async function* responsesStream(
           delta: event.delta,
           visibility: "summary",
         };
-      else if (
+      else if(event.type==='response.output_item.added'&&event.item?.type==='function_call'){
+        content=true;
+        yield {type:'tool_call_start',index:event.output_index??0,callId:event.item.call_id??'',name:event.item.name??''};
+      }else if (
         event.type === "response.function_call_arguments.delta" &&
         event.delta
       )
@@ -243,6 +246,7 @@ export async function* responsesStream(
   }
 }
 interface ResponsesEvent {
+  item?:{type?:string;name?:string;call_id?:string};
   type?: string;
   delta?: string;
   output_index?: number;

@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../unicode.js';
 import { MIME, type ExtractionErrorCode, type ExtractionFailure, type ExtractionLimits } from './types.js';
 
 export const DEFAULT_EXTRACTION_LIMITS: ExtractionLimits = Object.freeze({
@@ -21,7 +22,7 @@ export function sanitizeExtractedText(input: string, limit: number): { text: str
     if(inputChunk.length>=16_384){inputChunks.push(inputChunk);inputChunk='';}
   };
   const normalizedOutput=():{text:string;overflow:boolean}=>{
-    const normalized=[...inputChunks,inputChunk].join('').normalize('NFKC'),outputChunks:string[]=[];
+    const normalized=normalizeBounded([...inputChunks,inputChunk].join(''),'NFKC'),outputChunks:string[]=[];
     let outputChunk='',outputPoints=0,overflow=false;
     for(const point of normalized){
       const code=point.codePointAt(0)!;

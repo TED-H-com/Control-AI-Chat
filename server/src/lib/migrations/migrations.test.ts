@@ -1,3 +1,11 @@
+import { migration009 } from './009_registration_inbox_order.js';
+import { migration008 } from './008_registration_delivery.js';
+import { migration007 } from './007_registration_admission.js';
+import { migration006 } from './006_gateway_stream_leases.js';
+import { migration005 } from './005_gateway_windows.js';
+import { migration004 } from './004_gateway_settings.js';
+import { migration003 } from './003_gateway_usage.js';
+import { migration002 } from './002_gateway_keys.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -20,6 +28,14 @@ test('the baseline applies to a fresh database with only current model seeds',()
   runMigrations(db);
   assert.deepEqual(db.prepare('SELECT version,name,checksum_sha256 FROM schema_version').all(),[
     {version:1,name:'baseline',checksum_sha256:migration001.checksumSha256},
+    {version:2,name:'gateway_keys',checksum_sha256:migration002.checksumSha256},
+    {version:3,name:'gateway_usage',checksum_sha256:migration003.checksumSha256},
+    {version:4,name:'gateway_settings',checksum_sha256:migration004.checksumSha256},
+    {version:5,name:'gateway_windows',checksum_sha256:migration005.checksumSha256},
+    {version:6,name:'gateway_stream_leases',checksum_sha256:migration006.checksumSha256},
+    {version:7,name:'registration_admission',checksum_sha256:migration007.checksumSha256},
+    {version:8,name:'registration_delivery',checksum_sha256:migration008.checksumSha256},
+    {version:9,name:'registration_inbox_order',checksum_sha256:migration009.checksumSha256},
   ]);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions').pluck().get(),11);
   assert.equal(db.prepare('SELECT COUNT(*) FROM platform_model_versions WHERE effective_to IS NOT NULL').pluck().get(),0);
@@ -64,7 +80,7 @@ test('a database whose version-1 migration has a different name is refused',()=>
 test('a migration ledger newer than this build is refused',()=>{
   const db=database();
   runMigrations(db);
-  db.prepare("INSERT INTO schema_version VALUES(2,'future',?,0,0)").run('2'.repeat(64));
+  db.prepare("INSERT INTO schema_version SELECT max(version)+1,'future',?,0,0 FROM schema_version").run('2'.repeat(64));
   assert.throws(()=>runMigrations(db),/database is newer than this build/u);
   db.close();
 });

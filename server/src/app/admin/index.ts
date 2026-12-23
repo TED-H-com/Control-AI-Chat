@@ -1,3 +1,6 @@
+import { normalizeBounded } from '../../lib/unicode.js';
+import {APPLICATION_TTL_MS,registrationTarget} from '../identity/registration.js';
+import { PROVIDERS } from '../../lib/providers/registry.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { domainToASCII } from 'node:url';
 import type Database from 'better-sqlite3';
@@ -36,7 +39,7 @@ type Statement = Database.Statement<[TenantId, ...unknown[]], Row>;
 
 export interface AdminStatements {
   readonly getSettings: Statement; readonly updateSettings: Statement;
-  readonly listUsers: Statement; readonly getUser: Statement; readonly getUserByEmail: Statement; readonly insertUser: Statement; readonly updateUser: Statement; readonly deleteUser: Statement; readonly cancelUserCredentialLinks:Statement; readonly forceLogoutUserSessions:Statement;
+  readonly listUsers: Statement; readonly getUser: Statement; readonly communityInvite: Statement; readonly getUserByEmail: Statement; readonly insertUser: Statement; readonly updateUser: Statement; readonly deleteUser: Statement; readonly cancelUserCredentialLinks:Statement; readonly forceLogoutUserSessions:Statement;
   readonly listUserRoles: Statement; readonly listUserGroups: Statement; readonly roleId: Statement; readonly clearAssignableRoles: Statement; readonly assignRole: Statement;
   readonly listGroups: Statement; readonly getGroup: Statement; readonly insertGroup: Statement; readonly updateGroup: Statement; readonly deleteGroup: Statement; readonly updateGroupVersion:Statement; readonly addMember: Statement; readonly removeMember: Statement;
   readonly listModels: Statement; readonly getModel: Statement; readonly insertModel: Statement; readonly updateModel: Statement; readonly enableGroupModel: Statement; readonly disableGroupModel: Statement;
@@ -79,6 +82,7 @@ export function prepareAdminStatements(database: Database.Database): AdminStatem
             AND (g.id=q.group_value OR g.name=q.group_value COLLATE NOCASE)
         ))
       ORDER BY u.display_name,u.id`),
+    communityInvite:p("SELECT id FROM community_registrations WHERE tenant_id=? AND invited_user_id=? AND decision='approve'"),
     getUser:p(`SELECT id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at FROM users WHERE tenant_id=? AND id=? AND deleted_at IS NULL`),
     getUserByEmail:p(`SELECT id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at FROM users WHERE tenant_id=? AND email=?`),
     insertUser:p(`INSERT INTO users(tenant_id,id,email,display_name,status,locale,created_at,updated_at) VALUES(?, ?, ?, ?, 'invited',?, ?, ?) RETURNING id,email,display_name,status,locale,totp_enabled_at,created_at,updated_at,last_login_at`),
@@ -199,7 +203,7 @@ const locale=(value:unknown,name:string):Locale => {const parsed=s(value,name,10
 const optionalLocale=(value:unknown,name:string):Locale|null|undefined => value===undefined?undefined:value===null?null:locale(value,name);
 const optionalQuery=(value:string|undefined,name:string,max:number):string|null => {
   if(value===undefined||value.trim()==='')return null;
-  const parsed=value.trim().normalize('NFC');
+  const parsed=normalizeBounded(value.trim(),'NFC');
   if(parsed.length>max)throw new AdminError(422,`${name} must be at most ${max} characters`);
   return parsed;
 };
@@ -373,6 +377,96 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
       if(operation==='admin.legalHolds.release')return legalHoldReleaseIdempotency.execute(operation,request,(tx,at)=>releaseLegalHold(request,deps,tx,at,permit));
       if(operation==='admin.settings.update')return settingsUpdateIdempotency.execute(operation,request,
         (tx,at)=>updateSettings(request,deps,tx,at,permit));
+      if(operation==='admin.registrations.list'){
+        permit(request,'member.invite');
+        const tenant=db(request),at=now();
+        if(registrationTarget(deps.database)!==tenant.tenantId)return {body:{items:[]}};
+        const cursor=request.query.cursor;
+        const match=cursor===undefined?null:/^(\d{1,15})\.([a-f0-9-]{36})$/u.exec(cursor);
+        if(cursor!==undefined&&!match)throw new AdminError(422,'Invalid review cursor');
+        const items=tenant.all(deps.database.prepare<[TenantId,number,string,number,number],Row>(`SELECT a.id,a.email,a.display_name displayName,
+          a.requested_at requestedAt,a.decision IS NOT NULL AS retry FROM community_registrations a
+          WHERE a.tenant_id=? AND (a.requested_at,a.id)>(?,?) AND a.decision IS NOT 'reject' AND ((a.decision IS NULL AND a.requested_at>?) OR
+            (a.decision='approve' AND a.delivery_until<=? AND EXISTS(SELECT 1 FROM users u
+              WHERE u.tenant_id=a.tenant_id AND u.id=a.invited_user_id AND u.email=a.email
+              AND u.status='invited' AND u.deleted_at IS NULL)))
+          ORDER BY a.requested_at,a.id LIMIT 101`),match?Number(match[1]):-1,match?.[2]??'',at-APPLICATION_TTL_MS,at);
+        const last=items[99];
+        const nextCursor=items.length>100&&last?String(last.requestedAt)+'.'+String(last.id):null;
+        return {headers:{'Cache-Control':'no-store'},body:{enabled:true,mailConfigured:!!deps.mailer,items:items.slice(0,100),nextCursor}};
+      }
+      if(operation==='admin.registrations.decide'){
+        permit(request,'member.invite');
+        const tenant=db(request),id=request.params.id!,decision=b(request).decision;
+        if(registrationTarget(deps.database)!==tenant.tenantId)throw new AdminError(404,'Registration not configured');
+        if(decision!=='approve'&&decision!=='reject')throw new AdminError(422,'Choose approve or reject');
+        if(decision==='approve'&&!deps.mailer)throw new AdminError(503,'Configure mail delivery first','SERVICE_UNAVAILABLE');
+        // Only a committed decision may release an invitation. Replay data contains no bearer.
+        const outbox:{mail?:{url:string;email:string;locale:Locale;digest:string;expires:number}}={};
+        const result=invitationIdempotency.execute(operation,request,(tx,at)=>{
+          const row=tenant.get(deps.database.prepare<[TenantId,string],{email:string;displayName:string;locale:Locale;requested_at:number;
+            decision:string|null;invited_user_id:string|null;delivery_until:number}>(`SELECT email,display_name displayName,locale,requested_at,
+            decision,invited_user_id,delivery_until FROM community_registrations WHERE tenant_id=? AND id=?`),id);
+          if(!row)throw new AdminError(404,'Application not found');
+          if(!row.decision&&row.requested_at<=at-APPLICATION_TTL_MS)throw new AdminError(409,'Application expired');
+          const actor=request.tenant!.principal.userId;
+          if(decision==='reject'){
+            if(row.decision!==null)throw new AdminError(409,'Already reviewed');
+            tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+              SET decision='reject',reviewer_id=?,reviewed_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?`),actor,at,id);
+            return {status:204};
+          }
+          const first=row.decision===null;
+          const account=tenant.get(deps.statements.getUserByEmail,row.email);
+          if(first?!!account:row.decision!=='approve'||row.delivery_until>at||!account||account.status!=='invited'||
+            account.id!==row.invited_user_id)
+            throw new AdminError(409,'Application already reviewed');
+          const created=first?createUser({...request,body:{email:row.email,displayName:row.displayName,locale:row.locale,role:'member'}},
+            deps,tx,at,permit):null;
+          const userId=created?(created.body as {item:{id:string}}).item.id:row.invited_user_id!;
+          const roles=tenant.all(deps.statements.listUserRoles,userId);
+          if(roles.length!==1||roles[0]?.key!=='member')throw new AdminError(409,'Invitation role changed');
+          if(first){
+            const group=tenant.get(deps.database.prepare<[TenantId],{id:string}>(`SELECT id FROM groups
+              WHERE tenant_id=? AND is_system=1 AND deleted_at IS NULL ORDER BY created_at,id LIMIT 1`));
+            if(!group)throw new AdminError(409,'The default member group is unavailable');
+            tenant.run(deps.statements.addMember,at,group.id,userId);
+          }
+          const link=created?(created.body as {setup:DeliveredCredentialLink}).setup:
+            issueCredentialLinkInTransaction(deps.database,{tenantId:tenant.tenantId,userId,purpose:'setup',issuedByUserId:actor,
+              lifetimeMs:SETUP_LINK_TTL_MS,appOrigin:deps.appOrigin,now:at});
+          const url=link.url,expires=typeof link.expiresAt==='string'?Date.parse(link.expiresAt):link.expiresAt;
+          const digest=createHash('sha256').update(new URL(url).hash.slice(1)).digest('hex');
+          tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+            SET decision='approve',reviewer_id=?,reviewed_at=?,invited_user_id=?,delivery_until=?,activation_digest=?,sent_at=NULL
+            WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?`),actor,at,userId,at+60_000,digest,id);
+          outbox.mail={url,email:row.email,locale:row.locale,digest,expires};
+          return {status:first?201:200,headers:{'Cache-Control':'no-store'},body:{approved:true}};
+        });
+        const mail=outbox.mail;
+        if(!mail){
+          if(result.status!==204&&!tenant.get(deps.database.prepare<[TenantId,string],Row>(
+            'SELECT id FROM community_registrations WHERE tenant_id=? AND id=? AND sent_at IS NOT NULL'),id))
+            throw new AdminError(409,'Check delivery status before retrying');
+          return result;
+        }
+        let sent=false;
+        try{
+          const workspace=deps.database.prepare<[string],{name:string}>('SELECT name FROM tenants WHERE id=?').get(tenant.tenantId)!;
+          await deps.mailer!.send(credentialMail({to:mail.email,locale:mail.locale,workspaceName:workspace.name,purpose:'setup',
+            url:mail.url,expiresAt:mail.expires,timeZone:'UTC'}));
+          sent=now()<mail.expires;
+        }catch{sent=false}
+        const updated=tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
+          SET delivery_until=?,sent_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND activation_digest=?`),
+          sent?mail.expires:0,sent?now():null,id,mail.digest);
+        if(!sent||updated.changes!==1){
+          deps.database.prepare('UPDATE credential_links SET superseded_at=? WHERE tenant_id=? AND token_sha256=? AND consumed_at IS NULL')
+            .run(now(),tenant.tenantId,mail.digest);
+          throw new AdminError(503,'Invitation delivery failed. Retry from the review list.','SERVICE_UNAVAILABLE');
+        }
+        return result;
+      }
       if(operation==='admin.users.create'){
         const result=invitationIdempotency.execute(operation,request,(tx,at)=>createUser(request,deps,tx,at,permit));
         return finishCredentialDelivery(result,request,deps);
@@ -532,6 +626,7 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     const expected=expectedVersion(request),updatedAt=Math.max(at,expected+1);
     const row=tenant.get(deps.statements.updateUser,optionalString(input.displayName,200)??null,status??null,optionalLocale(input.locale,'locale')??null,updatedAt,target,expected);
     if(!row){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource was not found')}
+    if(status!==undefined&&status!=='active')tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_suspended',target);
     if(input.role!==undefined)assignRole(request,tenant,deps.statements,target,s(input.role,'role',30) as TenantRole,at,permit);
     const receipt=audit(input.role!==undefined?'admin.role_changed':'admin.user_updated',target,{fields});
     if(input.status==='active'&&previous.status!=='active')audit('admin.user_enabled',target);
@@ -545,6 +640,7 @@ function userMutation(operation:'admin.users.update'|'admin.users.delete',reques
     const expected=expectedVersion(request),updatedAt=Math.max(at,expected+1),deleted=tenant.run(deps.statements.deleteUser,updatedAt,updatedAt,target,expected);
     if(deleted.changes===0){if(tenant.get(deps.statements.getUser,target))changedSinceRead();throw new AdminError(404,'Resource not found')}
     tenant.run(deps.statements.cancelUserCredentialLinks,updatedAt,target);
+    tenant.run(deps.statements.forceLogoutUserSessions,at,'admin_deprovisioned',target);
     audit('admin.user_deleted',target);return {status:204};
   }
   throw new AdminError(404,'Resource not found');
@@ -585,7 +681,7 @@ function createGroup(request:RouteRequest,deps:AdminAdapterDependencies,tx:Audit
 
 function createModel(request:RouteRequest,deps:AdminAdapterDependencies,tx:AuditTransaction,at:number,permit:Permit):RouteResult {
   permit(request,'model.tenant_access.update');const tenant=db(request),input=b(request),id=randomUUID();
-  const row=one(tenant.get(deps.statements.insertModel,id,s(input.provider,'provider',30),s(input.providerModelId??input.modelKey,'providerModelId',200),s(input.displayName,'displayName',200),boolInt(input.enabled)??1,0,integer(input.contextWindowTokens,'contextWindowTokens',1),integer(input.maxOutputTokens,'maxOutputTokens',1),integer(input.inputPriceMicroUsdPerMillion,'inputPrice',0),integer(input.outputPriceMicroUsdPerMillion,'outputPrice',0),json(input.capabilities??[]),input.preferenceWeight===undefined?0:integer(input.preferenceWeight,'preferenceWeight'),at,at));
+  const row=one(tenant.get(deps.statements.insertModel,id,choice(s(input.provider,'provider',30),'provider',PROVIDERS),s(input.providerModelId??input.modelKey,'providerModelId',200),s(input.displayName,'displayName',200),boolInt(input.enabled)??1,0,integer(input.contextWindowTokens,'contextWindowTokens',1),integer(input.maxOutputTokens,'maxOutputTokens',1),integer(input.inputPriceMicroUsdPerMillion,'inputPrice',0),integer(input.outputPriceMicroUsdPerMillion,'outputPrice',0),json(input.capabilities??[]),input.preferenceWeight===undefined?0:integer(input.preferenceWeight,'preferenceWeight'),at,at));
   const receipt=tx.append({tenantId:tenant.tenantId,action:'admin.model_access_changed',
     actor:{type:'user',id:request.tenant!.principal.userId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},
     target:{type:'model',id},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},metadata:{}});
@@ -691,6 +787,7 @@ function changeGroupModelAccess(operation:'admin.models.enableForGroup'|'admin.m
   const versionRow=tenant.get(deps.statements.updateGroupVersion,nextVersion,groupId,expected);
   if(!versionRow){if(tenant.get(deps.statements.getGroup,groupId))changedSinceRead();throw new AdminError(404,'Resource was not found')}
   const enabled=operation==='admin.models.enableForGroup';
+  if(enabled){const model=tenant.get(deps.statements.getModel,modelId);if(model&&!(PROVIDERS as readonly string[]).includes(String(model.provider_key)))throw new AdminError(422,'Provider is not supported');}
   const result=enabled?tenant.run(deps.statements.enableGroupModel,groupId,modelId):tenant.run(deps.statements.disableGroupModel,groupId,modelId);
   if(result.changes===0)throw new AdminError(404,'Group or model was not found, or access already has that state',undefined,'group_model_state_unchanged');
   const version=Number(versionRow.updated_at);
@@ -705,6 +802,7 @@ function updateModel(request:RouteRequest,deps:AdminAdapterDependencies,tx:Audit
   const tenant=db(request),input=b(request),id=request.params.id!,pricingChanged=input.inputPriceMicroUsdPerMillion!==undefined||input.outputPriceMicroUsdPerMillion!==undefined;
   permit(request,pricingChanged?'model.pricing.update':'model.tenant_access.update');
   const expected=expectedVersion(request),updatedAt=Math.max(at,expected+1);
+  if(boolInt(input.enabled)===1){const model=tenant.get(deps.statements.getModel,id);if(model&&!(PROVIDERS as readonly string[]).includes(String(model.provider_key)))throw new AdminError(422,'Provider is not supported');}
   const row=tenant.get(deps.statements.updateModel,optionalString(input.displayName,200)??null,boolInt(input.enabled)??null,input.contextWindowTokens??null,input.maxOutputTokens??null,input.inputPriceMicroUsdPerMillion??null,input.outputPriceMicroUsdPerMillion??null,input.capabilities===undefined?null:json(input.capabilities),input.preferenceWeight===undefined?null:integer(input.preferenceWeight,'preferenceWeight'),updatedAt,id,expected);
   if(!row){if(tenant.get(deps.statements.getModel,id))changedSinceRead();throw new AdminError(404,'Resource was not found')}
   const receipt=tx.append({tenantId:tenant.tenantId,action:'admin.model_access_changed',
@@ -807,7 +905,8 @@ function issueAdminCredentialLink(request:RouteRequest,deps:AdminAdapterDependen
   }else if(target.status==='active'){
     purpose='reset';lifetimeMs=ADMIN_RESET_LINK_TTL_MS;
   }else throw new AdminError(409,'Credential links are unavailable for this user','CONFLICT','password_link_unavailable');
-  const advertised=credentialLinkForAccount({userId:actorId,roles:roles(request)},{userId:targetId,roles:targetRoles,status:String(target.status)});
+  const advertised=credentialLinkForAccount({userId:actorId,roles:roles(request)},{userId:targetId,roles:targetRoles,status:String(target.status),
+    communityInvite:target.status==='invited'&&!!tenant.get(deps.statements.communityInvite,targetId)});
   if(advertised!==purpose)throw new AdminError(403,'You cannot issue a password link for this user',undefined,'password_link_refused');
   const link=issueCredentialLinkInTransaction(deps.database,{tenantId:tenant.tenantId,userId:targetId,purpose,issuedByUserId:actorId,lifetimeMs,appOrigin:deps.appOrigin,now:at});
   const receipt=tx.append({tenantId:tenant.tenantId,action:'identity.credential_link_issued',actor:{type:'user',id:actorId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:'user',id:targetId},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:at},metadata:{purpose}});
@@ -885,7 +984,8 @@ const iso=(value:unknown):string|null => typeof value==='number'&&Number.isFinit
 function user(request:RouteRequest,tenant:TenantDb,row:Row,statements:AdminStatements):Row{const targetRoles=tenantRoles(tenant.all(statements.listUserRoles,row.id).map(x=>String(x.key)));return {
   id:String(row.id),email:String(row.email),displayName:String(row.display_name),status:String(row.status),
   roles:targetRoles,groups:tenant.all(statements.listUserGroups,row.id).map(group=>({id:String(group.id),name:String(group.name)})),
-  actions:accountActions({userId:request.tenant!.principal.userId,roles:roles(request)},{userId:String(row.id),roles:targetRoles,status:String(row.status)}),
+  actions:accountActions({userId:request.tenant!.principal.userId,roles:roles(request)},{userId:String(row.id),roles:targetRoles,status:String(row.status),
+    communityInvite:row.status==='invited'&&!!tenant.get(statements.communityInvite,row.id)}),
   mfaEnabled:row.totp_enabled_at!==null&&row.totp_enabled_at!==undefined,
   locale:String(row.locale),version:Number(row.updated_at),lastActiveAt:iso(row.last_login_at),createdAt:iso(row.created_at),updatedAt:iso(row.updated_at),
 }}
@@ -934,7 +1034,7 @@ function customTermsOperation(op:string,r:RouteRequest,t:TenantDb,i:Body,at:numb
   let incoming:string[];
   if(op.endsWith('.delete'))incoming=Array.isArray(i.terms)?i.terms as string[]:[i.term as string];
   else {if(!CUSTOM_TERM_ACTIONS.includes(i.action as CustomTermAction))throw new AdminError(422,`action must be one of ${CUSTOM_TERM_ACTIONS.join(', ')}`,undefined,'custom_terms_action_invalid');if(!Array.isArray(i.terms)||i.terms.length<1)throw new AdminError(422,'terms must contain at least one term',undefined,'custom_terms_required');incoming=i.terms as string[]}
-  const normalized=[...new Set(incoming.map(value=>typeof value==='string'?value.trim().normalize('NFC'):'').filter(Boolean))];
+  const normalized=[...new Set(incoming.map(value=>typeof value==='string'?normalizeBounded(value.trim(),'NFC'):'').filter(Boolean))];
   if(!normalized.length)throw new AdminError(422,'At least one non-blank term is required',undefined,'custom_terms_blank');
   for(const term of normalized)if(term.length<2||term.length>256)throw new AdminError(422,'Each term must be between 2 and 256 characters',undefined,'custom_term_length');
   let detector=t.get(sx.customTermsDetector),rules=t.all(sx.customTermsRules);
@@ -948,5 +1048,7 @@ function customTermsOperation(op:string,r:RouteRequest,t:TenantDb,i:Body,at:numb
     const union=[...sets.values()].flatMap(set=>[...set]);const cfg=json(termsConfig(union));t.get(sx.updateDetector,cfg,createHash('sha256').update(cfg).digest('hex'),1,at,detector.id,detector.updated_at)}
   const receipt=audit(r,op.endsWith('.delete')?'gate.rule_deleted':'gate.rule_updated','policy_rule',detector?String(detector.id):null,{kind:'custom_terms',count:normalized.length});return{body:{...customTermsState(t,sx),auditEventId:receipt.id}};
 }
-async function testRule(request:RouteRequest,input:Body,permit:Permit):Promise<RouteResult>{permit(request,'policy.update');const draft=(typeof input.rule==='object'&&input.rule!==null?input.rule:input) as Body,text=s(input.sampleText??input.text,'sampleText',1_000_000),kind=normalizeDetector(s(draft.detectorKind??draft.detector,'detectorKind',40)),action=s(draft.action,'action',40) as GateAction;const rule:ResolvedRule={id:'draft',revision:1,name:'Draft rule',detectorKind:kind,action,passMask:(draft.direction==='inbound'?'postflight':'preflight'),priority:100,scopeType:'org',scopeId:request.tenant!.principal.tenantId,config:(typeof draft.config==='object'&&draft.config!==null?draft.config:{}) as Readonly<Record<string,unknown>>,failureMode:'closed',sourceOrder:0};const engine=new DefaultGateEngine({detectors:deterministicDetectors()});const verdict=await engine.evaluate({evaluationId:randomUUID(),requestId:request.requestId,pass:rule.passMask==='postflight'?'postflight':'preflight',subject:{tenantId:request.tenant!.principal.tenantId,userId:request.tenant!.principal.userId,groupIds:[],roles:request.tenant!.principal.roles},conversationId:null,messageId:null,projectId:null,providerId:'draft',modelId:'draft',locale:'en',nowMs:Date.now(),parts:[{id:'sample',source:'user_prompt',text,mimeType:null,fileId:null,provenance:{draft:true}}],policySnapshot:{snapshotId:'draft',tenantId:request.tenant!.principal.tenantId,policyVersion:0,fingerprint:createHash('sha256').update(JSON.stringify(draft)).digest('hex'),rules:[rule],createdAtMs:Date.now()},abortSignal:new AbortController().signal,confirmedWarningToken:null,metadata:{draft:true}});return{body:{published:false,action:verdict.action,disposition:verdict.disposition,matches:verdict.matches.map(m=>({category:m.category,confidence:m.confidence,safeExcerpt:m.safeExcerpt,start:m.span?.start??null,end:m.span?.end??null})),degraded:verdict.degraded,failureCodes:verdict.failureCodes,timings:verdict.timings}}}
+// Detectors keep what they compile for a rule under its id and revision, so each draft is a revision of
+// its own, taken from its fingerprint.
+async function testRule(request:RouteRequest,input:Body,permit:Permit):Promise<RouteResult>{permit(request,'policy.update');const draft=(typeof input.rule==='object'&&input.rule!==null?input.rule:input) as Body,text=s(input.sampleText??input.text,'sampleText',1_000_000),kind=normalizeDetector(s(draft.detectorKind??draft.detector,'detectorKind',40)),action=s(draft.action,'action',40) as GateAction,fingerprint=createHash('sha256').update(JSON.stringify(draft)).digest('hex');const rule:ResolvedRule={id:'draft',revision:Number.parseInt(fingerprint.slice(0,12),16),name:'Draft rule',detectorKind:kind,action,passMask:(draft.direction==='inbound'?'postflight':'preflight'),priority:100,scopeType:'org',scopeId:request.tenant!.principal.tenantId,config:(typeof draft.config==='object'&&draft.config!==null?draft.config:{}) as Readonly<Record<string,unknown>>,failureMode:'closed',sourceOrder:0};const engine=new DefaultGateEngine({detectors:deterministicDetectors()});const verdict=await engine.evaluate({evaluationId:randomUUID(),requestId:request.requestId,pass:rule.passMask==='postflight'?'postflight':'preflight',subject:{tenantId:request.tenant!.principal.tenantId,userId:request.tenant!.principal.userId,groupIds:[],roles:request.tenant!.principal.roles},conversationId:null,messageId:null,projectId:null,providerId:'draft',modelId:'draft',locale:'en',nowMs:Date.now(),parts:[{id:'sample',source:'user_prompt',text,mimeType:null,fileId:null,provenance:{draft:true}}],policySnapshot:{snapshotId:'draft',tenantId:request.tenant!.principal.tenantId,policyVersion:0,fingerprint,rules:[rule],createdAtMs:Date.now()},abortSignal:new AbortController().signal,confirmedWarningToken:null,metadata:{draft:true}});return{body:{published:false,action:verdict.action,disposition:verdict.disposition,matches:verdict.matches.map(m=>({category:m.category,confidence:m.confidence,safeExcerpt:m.safeExcerpt,start:m.span?.start??null,end:m.span?.end??null})),degraded:verdict.degraded,failureCodes:verdict.failureCodes,timings:verdict.timings}}}
 function normalizeDetector(value:string):DetectorKind {const map:Record<string,DetectorKind>={keyword:'keyword',regex:'keyword',phrase:'keyword',pii:'pii',secret:'secret',source_code:'source_code',classification:'classification_tag',classification_tag:'classification_tag',prompt_injection:'prompt_injection',injection:'prompt_injection',semantic:'semantic_policy',institution:'institution_name',institution_name:'institution_name'};const kind=map[value];if(!kind||kind==='semantic_policy')throw new AdminError(422,kind==='semantic_policy'?'Draft semantic rules require a configured classifier':'Unsupported detector kind');return kind}

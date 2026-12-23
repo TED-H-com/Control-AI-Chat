@@ -4,6 +4,11 @@ import { forTenant, type TenantDb } from '../db.js';
 import { apiError } from './errors.js';
 
 export interface TenantContext {
+  readonly gatewayAuthorized?:()=>boolean;
+  readonly gatewayTools?:import('../../routes/gateway-tools.js').GatewayTools|undefined;
+  readonly gatewayHistory?:readonly import('../providers/types.js').ChatMessage[];
+  readonly gatewayGate?:'enforce'|'monitor'|'off';
+  readonly pool?:import('../../routes/gateway-pool.js').GatewayPool|undefined;
   readonly principal: RequestPrincipal;
   readonly db: TenantDb;
   readonly requestId: string;

@@ -9,7 +9,7 @@ import {
   type FastMultiModelPlan, type ReservationGrant, type RoutingCandidate, type RoutingEffort,
   type SettlementInput, type SingleRouteSelection,
 } from '../../lib/governance/index.js';
-import { estimateUsage } from '../../lib/providers/metering.js';
+import { estimateUsage, usage as measuredUsage } from '../../lib/providers/metering.js';
 import type { ProviderRegistry } from '../../lib/providers/registry.js';
 import type { TenantProviderRegistry } from '../../lib/providers/tenant-registry.js';
 import type { ChatMessage, ChatProvider, ChatRequest, ModelCatalogEntry, ReasoningEffort, StreamEvent as ProviderEvent, Usage } from '../../lib/providers/types.js';
@@ -18,7 +18,7 @@ import type { ApiError, ChatInput, ChatRun, EditResendInput, GateAction, Message
 import type { TenantId } from '../../shared/types.js';
 import { forTenant, type TenantDb } from '../../lib/db.js';
 import type { TenantContext } from '../../lib/http/index.js';
-import type { ChatGateResult, ChatPipelineServices, ChatReservation, ProviderChunk } from '../../routes/chat.js';
+import type { ChatGateResult, ChatPipelineServices, ChatReservation, ProviderChunk } from './pipeline.js';
 import type { WarnedRunPipeline } from './confirm-run.js';
 import { protectedContentDigest, protectedIdempotencyDigest, sealApprovalEnvelope } from './approval-envelope.js';
 import { assembleAuthorizedProviderContext } from './attachment-context.js';
@@ -44,7 +44,7 @@ interface ExistingViolationRow { id:string;approval_id:string|null;status:string
 interface IdempotencyRow { id:string;request_sha256:string;status:'claimed'|'dispatching'|'completed'|'failed';run_id:string|null;response_json:string|null }
 interface WarningExpiryRow { tenant_id:TenantId;evaluation_id:string;user_id:string|null;conversation_id:string|null;message_id:string|null;direction:'outbound'|'file';matched_detector_keys_json:string;idempotency_id:string|null;run_id:string|null;assistant_message_id:string|null;response_json:string|null }
 interface ConfirmedWarning { readonly evaluationId:string;readonly token:string;readonly policyFingerprint:string;readonly ruleIds:readonly string[] }
-interface RunState { tenantId:TenantId;userId:string;run:ChatRun;assistant:Message;model:ModelRow;messages:readonly ChatMessage[];providerMessages:readonly ChatMessage[]|null;outboundText:string;attachments:readonly AttachmentRow[];projectId:string|null;attachmentContextTruncated:boolean;reasoningEffort:ReasoningEffort;idempotencyId:string;preflight:GateVerdict|null;preflightDirection:'outbound'|'file';postflight:GateVerdict|null;reservation:ReservationGrant|null;usage:Usage|null;providerRequestId:string|null;finishReason:string|null;postflightText:string;cancelled:boolean;pendingPersistence:(()=>void)|null;newConversation:boolean;parentMessageId:string|null;sequenceNo:number;editedFromMessageId:string|null;confirmedWarnings:Partial<Record<'outbound'|'file',ConfirmedWarning>>;submittedAction:'chat.message_submitted'|'chat.message_regenerated'|'chat.message_edited_resubmitted';submitted:boolean;routingMode:'auto'|'single'|'multi_model';routingEffort:RoutingEffort;routingPreferredProvider:'openai'|'anthropic'|'google'|'xai'|null;routingPreferredModelId:string|null;routingTaskText:string;routingEstimatedOutputTokens:number;routeDecisionId:string|null;routeSelection:SingleRouteSelection|null;multiPlan:FastMultiModelPlan|null;multiWorkflowId:string|null;providerCostMicrousd:number|null;customerChargeMicrousd:number|null;baselineCostMicrousd:number|null;savingsMicrousd:number|null;credentialSource:'platform'|'byok'|'legacy_unknown' }
+interface RunState { tenantId:TenantId;userId:string;run:ChatRun;assistant:Message;model:ModelRow;messages:readonly ChatMessage[];providerMessages:readonly ChatMessage[]|null;outboundText:string;attachments:readonly AttachmentRow[];projectId:string|null;attachmentContextTruncated:boolean;reasoningEffort:ReasoningEffort;idempotencyId:string;preflight:GateVerdict|null;preflightDirection:'outbound'|'file';postflight:GateVerdict|null;reservation:ReservationGrant|null;usage:Usage|null;providerRequestId:string|null;finishReason:Extract<ProviderEvent,{type:'finish'}>['reason']|null;postflightText:string;cancelled:boolean;pendingPersistence:(()=>void)|null;newConversation:boolean;parentMessageId:string|null;sequenceNo:number;editedFromMessageId:string|null;confirmedWarnings:Partial<Record<'outbound'|'file',ConfirmedWarning>>;submittedAction:'chat.message_submitted'|'chat.message_regenerated'|'chat.message_edited_resubmitted';submitted:boolean;routingMode:'auto'|'single'|'multi_model';routingEffort:RoutingEffort;routingPreferredProvider:'openai'|'anthropic'|'google'|'xai'|null;routingPreferredModelId:string|null;routingTaskText:string;routingEstimatedOutputTokens:number;routeDecisionId:string|null;routeSelection:SingleRouteSelection|null;multiPlan:FastMultiModelPlan|null;multiWorkflowId:string|null;providerCostMicrousd:number|null;customerChargeMicrousd:number|null;baselineCostMicrousd:number|null;savingsMicrousd:number|null;credentialSource:'platform'|'byok'|'legacy_unknown' }
 interface RunState { tone?:ToneKey }
 interface RunState { role?:RoleKey }
 interface RunState { assistantId?:string;assistantPrompt?:string }
@@ -330,7 +330,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const estimatedInput=this.#estimateInput(routingTaskText),estimatedOutput=ROUTING_OUTPUT_TOKEN_ESTIMATE;
     let routeSelection:SingleRouteSelection|null=null,multiPlan:FastMultiModelPlan|null=null,model:ModelRow|undefined;
     const routeUnavailableReason=routingMode==='multi_model'?'chat_multi_model_unavailable':requestedModel?'chat_model_not_allowed':preferredProvider?'chat_provider_not_allowed':'chat_no_models_available';
-    const candidates=loadRoutingCandidates(this.#database,{tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:estimatedInput,outputTokens:estimatedOutput,now});
+    const candidates=loadRoutingCandidates(this.#database,{pool:tenant.pool,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:estimatedInput,outputTokens:estimatedOutput,now});
     if(routingMode==='multi_model'){
       multiPlan=selectFastMultiModelPlan(candidates);
       const representative=[...multiPlan.executions].sort((left,right)=>right.candidate.estimatedProviderCostMicrousd-left.candidate.estimatedProviderCostMicrousd)[0]?.candidate;
@@ -352,7 +352,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const run:ChatRun={id:runId,conversationId,userMessageId:userId,assistantMessageId,status:'gating',streamUrl:`/api/v1/chat/runs/${runId}/events`,createdAt:new Date(now).toISOString()};
     const assistant=this.#publicMessage({id:assistantMessageId,conversation_id:conversationId,parent_message_id:userId,role:'assistant',status:'pending',sequence_no:seq+1,model_catalog_id:model.id,provider_key:model.provider_key,input_tokens:null,output_tokens:null,cost_microusd:null,policy_action:null,created_at:now,text_content:''});
     const branchAt=mode==='create'?null:source!.sequence_no;
-    const history:ChatMessage[]=[...tdb.all(this.#q.history,conversationId,tenant.principal.userId,branchAt,branchAt??0).map(row=>({role:row.role,content:[{type:'text' as const,text:row.text_content??''}]})),{role:'user',content:[{type:'text',text:content}]}];
+    const history:ChatMessage[]=[...(tenant.gatewayHistory??[]),...tdb.all(this.#q.history,conversationId,tenant.principal.userId,branchAt,branchAt??0).map(row=>({role:row.role,content:[{type:'text' as const,text:row.text_content??''}]})),{role:'user',content:[{type:'text',text:content}]}];
     try{this.#database.transaction(()=>{
       this.#q.insertIdempotency.run(idempotencyId,tenant.principal.tenantId,tenant.principal.userId,idempotency.method,idempotency.path,idempotency.key,requestDigest,runId,conversationId,userId,assistantMessageId,now,now);
       if(routeDecisionId)this.#q.insertRoutingDecision.run(routeDecisionId,tenant.principal.tenantId,`chat:${idempotencyId}`,runId,tenant.principal.userId,routingMode,assistantRow?null:preferredProvider??null,requestedModel??null,routingEffort,
@@ -377,7 +377,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const state=this.#state(tenant,input.runId); if(input.direction==='file') throw new Error('File gate is not a chat operation');
     if(input.direction==='outbound')return this.#gatePreflight(tenant,state,input.text,signal);
     const parts=[{id:state.assistant.id,source:'provider_response' as const,text:input.text,mimeType:'text/plain',fileId:null,provenance:{}}];
-    const policy=this.#policy(tenant,this.#groups(tenant),state.model.id,'postflight','inbound');
+    const policy=this.#policy(tenant,this.#groups(tenant),state.model.id,'postflight','inbound',this.#policyModels(state));
     const verdict=await this.#gate.evaluate(this.#gateContext(tenant,state,'postflight',signal,parts,policy,'inbound'));
     if(!state.postflight||GATE_ACTION_RANK[verdict.action]>=GATE_ACTION_RANK[state.postflight.action])state.postflight=verdict;
     const durableApprovalId=this.#audit.transact(tx=>this.#persistDecision(tenant,state,verdict,input.text,'inbound',tx.append));
@@ -393,8 +393,9 @@ export class GovernedChatApplication implements ChatPipelineServices {
     const groups=tenant.db.all(this.#q.groups,tenant.principal.userId).map(x=>x.group_id);
     const providerText=state.providerMessages.flatMap(message=>message.content).filter(part=>part.type==='text').map(part=>part.text).join('\n');
     const now=this.#now();
+    const policyModelsBefore=[state.model.id,...this.#policyModels(state)].sort();
     if(state.routeSelection){
-      const candidates=loadRoutingCandidates(this.#database,{tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:this.#estimateInput(providerText),outputTokens:state.routingEstimatedOutputTokens,now});
+      const candidates=loadRoutingCandidates(this.#database,{pool:tenant.pool,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,inputTokens:this.#estimateInput(providerText),outputTokens:state.routingEstimatedOutputTokens,now});
       const routingIntent={mode:state.routingMode as 'auto'|'single',effort:state.routingEffort,
         ...(state.routingPreferredProvider?{preferredProvider:state.routingPreferredProvider}:{}),
         ...(state.routingPreferredModelId?{preferredTenantModelId:state.routingPreferredModelId}:{}),
@@ -409,6 +410,8 @@ export class GovernedChatApplication implements ChatPipelineServices {
       if(model.id!==state.model.id){state.model=model;Object.assign(state.assistant,{modelId:model.id,provider:model.provider_key});if(tenant.db.run(this.#q.updateAssistantRoute,model.id,model.provider_key,state.assistant.id).changes!==1)throw new Error('Multi-model route could not update the pending assistant');state.providerMessages=assembleAuthorizedProviderContext({messages:state.providerMessages,attachments:[],modelContextWindow:model.context_window,configuredMaxOutput:model.max_output_tokens}).messages;}
       state.multiPlan=plan;
     }
+    const policyModelsAfter=[state.model.id,...this.#policyModels(state)].sort();
+    if(JSON.stringify(policyModelsBefore)!==JSON.stringify(policyModelsAfter)&&this.#preflightPolicies(tenant,state).fingerprint!==state.preflight.policyFingerprint)throw Object.assign(new Error('Policy changed'),{code:'POLICY_VERSION_CHANGED'});
     const multi=state.multiPlan!==null;
     const estimatedInputTokens=multi?this.#estimateInput(providerText)*5+10*512:this.#estimateInput(providerText);
     const requestedMaxOutputTokens=multi?Math.min(state.model.max_output_tokens,5*512):state.model.max_output_tokens;
@@ -440,6 +443,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
   }
 
   async *streamProvider(tenant:TenantContext,_request:unknown,authorized:{preflightDecisionId:string;reservationId:string;effectiveText:string},signal:AbortSignal):AsyncIterable<ProviderChunk> {
+    signal.throwIfAborted();
     const state=[...this.#runs.values()].find(x=>x.tenantId===tenant.principal.tenantId&&x.userId===tenant.principal.userId&&x.preflight?.evaluationId===authorized.preflightDecisionId);
     if(!state||state.reservation?.reservationId!==authorized.reservationId) throw new Error('Provider request is not gate and budget authorized');
     assertProviderTransportAuthorized(state.preflight!);
@@ -468,7 +472,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
         state.providerRequestId=`multi:${state.multiWorkflowId}`;state.finishReason='stop';
         const completedAt=this.#now();if(tenant.db.run(this.#q.finishMultiWorkflow,'completed',6,completedAt,null,completedAt,state.multiWorkflowId,this.#multiWorkflowOwner,completedAt).changes!==1)throw new Error('Multi-model workflow completion fence was lost');
         yield{type:'text',text:result.text};
-        yield{type:'usage',inputTokens:result.inputTokens,outputTokens:result.outputTokens,costUsd:(aggregate?.provider_cost??0)/1_000_000};
+        yield{type:'usage',inputTokens:result.inputTokens,outputTokens:result.outputTokens,finishReason:state.finishReason,costUsd:(aggregate?.provider_cost??0)/1_000_000};
         return;
       }catch(error){
         const aggregate=this.#q.multiBilling.get(tenant.principal.tenantId,state.multiWorkflowId);
@@ -482,19 +486,25 @@ export class GovernedChatApplication implements ChatPipelineServices {
       finally{signal.removeEventListener('abort',relay);this.#aborters.delete(state.run.id);}
     }
     // Rebuild the final user part from the verdict. This is also used for retries/fallbacks by callers.
-    const messages=state.providerMessages;
+    const tools=tenant.gatewayTools;
+    const messages=tools&&state.providerMessages?tools.authorizedMessages(state.providerMessages):state.providerMessages;
     if(!messages)throw new Error('Complete provider context was not authorized');
-    const entry=this.#catalogEntry(state.model); const resolved=this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
+    state.providerRequestId=null;state.usage=null;state.finishReason=null;state.postflightText='';
+    state.providerCostMicrousd=null;state.customerChargeMicrousd=null;
+    const entry=this.#catalogEntry(state.model); const resolved=tenant.pool
+      ?{provider:tenant.pool.acquire(state.model.id,state.model.provider_key,state.reservation),credentialSource:'byok' as const}
+      :this.#providerFor(tenant.principal.tenantId,state.model.provider_key,state.credentialSource),provider=resolved.provider;state.credentialSource=resolved.credentialSource;
     // This is the actual registry resolution, not the route's earlier prediction. Persist it against
     // the exact reservation before entering provider code so restart billing can distinguish platform
     // markup from BYOK zero-charge without guessing from mutable provider configuration.
     if(tenant.db.run(this.#q.checkpointCredentialSource,state.credentialSource,state.reservation.reservationId).changes!==1)
       throw new Error('Provider credential source could not be checkpointed before dispatch');
     const controller=new AbortController(); this.#aborters.set(state.run.id,controller); const relay=()=>controller.abort(); signal.addEventListener('abort',relay,{once:true});
-    const request:ChatRequest={context:{requestId:tenant.requestId,streamId:state.run.id,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,groupIds:[],conversationId:state.run.conversationId,sourceMessageId:state.run.userMessageId,locale:'en'},provider:state.model.provider_key,protocol:entry.protocol,model:state.model.model_key,messages,tools:[],toolChoice:'none',maxOutputTokens:state.reservation.allowedMaxOutputTokens,reasoningEffort:state.reasoningEffort,stop:[],metadata:{gateDecisionId:authorized.preflightDecisionId},signal:controller.signal};
-    let cumulative='',usage:Usage|null=null;
+    const request:ChatRequest={context:{requestId:tenant.requestId,streamId:state.run.id,tenantId:tenant.principal.tenantId,userId:tenant.principal.userId,groupIds:[],conversationId:state.run.conversationId,sourceMessageId:state.run.userMessageId,locale:'en'},provider:state.model.provider_key,protocol:entry.protocol,model:state.model.model_key,messages,tools:tools?.specs??[],toolChoice:tools?'auto':'none',maxOutputTokens:state.reservation.allowedMaxOutputTokens,reasoningEffort:state.reasoningEffort,stop:[],metadata:{gateDecisionId:authorized.preflightDecisionId},signal:controller.signal};
+    let cumulative='',usage:Usage|null=null,providerFinished=false;
     try {
       for await(const event of provider.stream(request)){
+        tools?.receive(event);
         if(event.type==='start')state.providerRequestId=event.providerRequestId??request.context.requestId;
         else if(state.providerRequestId===null)state.providerRequestId=request.context.requestId;
         const chunk=this.#providerChunk(event);
@@ -502,15 +512,30 @@ export class GovernedChatApplication implements ChatPipelineServices {
         if(event.type==='usage'){usage=event.usage;state.usage=event.usage;}
         if(chunk&&chunk.type!=='usage'){cumulative+=chunk.text;state.postflightText=cumulative;yield chunk;}
       }
-      const finalUsage=usage??estimateUsage(request,cumulative);state.usage=finalUsage;this.#recordStateBilling(state,finalUsage);
-      yield {type:'usage',inputTokens:finalUsage.inputTokens,outputTokens:finalUsage.outputTokens,costUsd:(state.providerCostMicrousd??0)/1_000_000};
-    }catch(error){
-      if(state.providerRequestId!==null||usage!==null||cumulative.length>0){
-        const partialUsage=usage??estimateUsage(request,cumulative);state.usage=partialUsage;state.postflightText=cumulative;state.finishReason??='error';this.#recordStateBilling(state,partialUsage);
+      providerFinished=true;
+      if(tools?.calls.size){
+        const text=tools.complete();
+        const verdict=await this.gate(tenant,{direction:'inbound',text,runId:state.run.id},signal);
+        if(!['allow','flag'].includes(verdict.action)||verdict.effectiveText!==text)
+          throw Object.assign(new Error('Tool call blocked'),{code:'GATE_BLOCKED'});
+        cumulative+=text;
       }
-      throw error;
+      const finalUsage=usage??estimateUsage(request,cumulative);state.usage=finalUsage;this.#recordStateBilling(state,finalUsage);
+      yield {type:'usage',inputTokens:finalUsage.inputTokens,outputTokens:finalUsage.outputTokens,finishReason:state.finishReason??'stop',costUsd:(state.providerCostMicrousd??0)/1_000_000};
+    }finally {
+      signal.removeEventListener('abort',relay);
+      this.#aborters.delete(state.run.id);
+      if(!providerFinished)controller.abort();
+      // A gate can close the iterator without throwing into it. Price both exits before settlement.
+      if(state.providerCostMicrousd===null&&(state.providerRequestId!==null||usage||cumulative)){
+        // A finished tool call is already part of the text; an interrupted one only has its arguments so far.
+        const argumentsText=tools?[...tools.calls.values()].map(call=>call.function.arguments).join(''):'';
+        const estimate=estimateUsage(request,cumulative+argumentsText);
+        state.usage=usage?measuredUsage(usage.inputTokens,Math.max(usage.outputTokens,estimate.outputTokens),usage):estimate;
+        state.finishReason??='error';this.#recordStateBilling(state,state.usage);
+      }
+      tenant.pool?.settle(state.usage?state.usage.inputTokens+state.usage.outputTokens:0,state.providerCostMicrousd??0);
     }
-    finally { signal.removeEventListener('abort',relay);this.#aborters.delete(state.run.id); }
   }
 
   async persistEvent(tenant:TenantContext,runId:string,eventId:number,event:StreamEvent):Promise<void>{const state=this.#state(tenant,runId);const list=this.#events.get(runId)??[];list.push({id:eventId,event});if(list.length>256)list.shift();this.#events.set(runId,list);const waiting=this.#eventWaiters.get(runId);if(waiting){this.#eventWaiters.delete(runId);for(const wake of waiting)wake();}if(event.event==='run.status'&&event.data.status==='awaiting_confirmation')this.#scheduleDurableWarningSweep();else if((event.event==='run.status'&&event.data.status==='awaiting_approval')||event.event==='run.completed'||event.event==='run.failed'||event.event==='run.cancelled')this.#cleanupRun(runId);}
@@ -530,11 +555,12 @@ export class GovernedChatApplication implements ChatPipelineServices {
   }
   async audit(tenant:TenantContext,run:ChatRun,outcome:'success'|'failure'|'denied',metadata:Readonly<Record<string,unknown>>):Promise<void>{const state=this.#state(tenant,run.id);this.#auditEvent(tenant,state,outcome==='success'?'chat.message_completed':'chat.message_stopped',outcome,metadata);state.pendingPersistence?.();state.pendingPersistence=null;const now=this.#now(),response=JSON.stringify({run:state.run,assistant:state.assistant,...(state.run.status==='failed'&&state.error?{error:state.error,...(state.failurePartialMessageId!==undefined?{partialMessageId:state.failurePartialMessageId}:{}),...(state.failureGateNotice?{gateNotice:state.failureGateNotice}:{})}:{})});this.#q.finishIdempotency.run(outcome==='success'?'completed':'failed',response,now,now,tenant.principal.tenantId,state.idempotencyId);}
   async getRun(tenant:TenantContext,id:string):Promise<ChatRun|null>{const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json)return(JSON.parse(saved.response_json) as {run:ChatRun}).run;const state=this.#runs.get(id);return state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId?state.run:null;}
-  async *replay(tenant:TenantContext,id:string,after:number,signal:AbortSignal){const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as DurableRunResponse,events=durableReplayEvents(id,response);for(let index=0;index<events.length;index++)if(index+1>after)yield{id:index+1,event:events[index]!};return;}const state=this.#runs.get(id);if(state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId){let cursor=after;while(!signal.aborted){const available=(this.#events.get(id)??[]).filter(item=>item.id>cursor);for(const item of available){if(signal.aborted)return;cursor=item.id;yield item;if(closesReplayStream(item.event))return;}
+  async *replay(tenant:TenantContext,id:string,after:number,signal:AbortSignal){const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as DurableRunResponse,events=durableReplayEvents(id,response);for(let index=0;index<events.length;index++)if(index+1>after)yield{id:index+1,event:events[index]!};return;}const state=this.#runs.get(id);if(state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId){const events=this.#events.get(id)??[];this.#events.set(id,events);let cursor=after;while(!signal.aborted){const available=events.filter(item=>item.id>cursor);for(const item of available){if(signal.aborted)return;cursor=item.id;yield item;if(closesReplayStream(item.event))return;}
+      if(this.#runs.get(id)!==state){if(events.some(item=>item.id>cursor))continue;return;}
       // Register before checking the buffer again. An event can arrive while the consumer handles the
       // last yield; the second check closes that lost-wakeup window without polling the database.
       let wake=()=>{};const pending=new Promise<void>(resolve=>{const finish=()=>{signal.removeEventListener('abort',finish);const waiters=this.#eventWaiters.get(id);waiters?.delete(finish);if(waiters?.size===0)this.#eventWaiters.delete(id);resolve();};wake=finish;const waiters=this.#eventWaiters.get(id)??new Set<()=>void>();waiters.add(finish);this.#eventWaiters.set(id,waiters);signal.addEventListener('abort',finish,{once:true});});
-      if(signal.aborted||(this.#events.get(id)??[]).some(item=>item.id>cursor))wake();
+      if(signal.aborted||events.some(item=>item.id>cursor))wake();
       await pending;
     }return;}throw new Error('Chat run was not found');}
   async cancel(tenant:TenantContext,id:string):Promise<'accepted'|'terminal'|'missing'>{const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json){const response=JSON.parse(saved.response_json) as {run:ChatRun};if(['completed','failed','cancelled'].includes(response.run.status))return'terminal';}const state=this.#runs.get(id);if(!state||state.tenantId!==tenant.principal.tenantId||state.userId!==tenant.principal.userId)return'missing';if(['completed','failed','cancelled'].includes(state.run.status))return'terminal';state.cancelled=true;this.#aborters.get(id)?.abort();return'accepted';}
@@ -723,10 +749,20 @@ export class GovernedChatApplication implements ChatPipelineServices {
       projectId:state.projectId,providerId:state.model.provider_key,modelId:state.model.id,locale:'en',nowMs:this.#now(),parts,
       policySnapshot,abortSignal:signal,confirmedWarningToken,metadata:{runId:state.run.id,direction}};
   }
-  #policy(tenant:TenantContext,groups:readonly string[],modelId:string,pass:'preflight'|'postflight',direction:'outbound'|'inbound'|'file'):ResolvedPolicySnapshot{const tenantId=tenant.principal.tenantId,rows=tenant.db.all(this.#q.policies,tenant.principal.userId,JSON.stringify(groups),modelId,direction);const rules=rows.map((x,i)=>({id:x.id,revision:x.revision,name:x.name,detectorKind:x.detector_kind,action:x.action,passMask:x.pass_mask,priority:x.priority,scopeType:x.scope_type,scopeId:x.scope_id,config:JSON.parse(x.config_json) as Record<string,unknown>,failureMode:x.failure_mode,sourceOrder:i}));return resolvePolicy({tenantId,modelId,subject:{tenantId,userId:tenant.principal.userId,groupIds:groups,roles:tenant.principal.roles},pass,policyVersion:1,rules,nowMs:this.#now()});}
+  #policy(tenant:TenantContext,groups:readonly string[],modelId:string,pass:'preflight'|'postflight',direction:'outbound'|'inbound'|'file',additionalModelIds:readonly string[]=[]):ResolvedPolicySnapshot{const tenantId=tenant.principal.tenantId,seen=new Set<string>(),rows=[modelId,...additionalModelIds].flatMap(id=>tenant.db.all(this.#q.policies,tenant.principal.userId,JSON.stringify(groups),id,direction)).filter(row=>{if(seen.has(row.id))return false;seen.add(row.id);return true;});const mode=tenant.gatewayGate;
+    const rules=rows.flatMap((x,i)=>{
+      const managed=false;
+      if(!managed&&mode==='off')return [];
+      // Program calls cannot confirm a browser warning or resume an approval on a different credential.
+      const action:GateAction=!managed&&mode==='monitor'&&x.action!=='allow'?'flag'
+        :mode&&(x.action==='warn'||x.action==='require_approval')?'block':x.action;
+      return [{id:x.id,revision:x.revision,name:x.name,detectorKind:x.detector_kind,action,passMask:x.pass_mask,priority:x.priority,scopeType:x.scope_type,scopeId:x.scope_id,config:JSON.parse(x.config_json) as Record<string,unknown>,failureMode:x.failure_mode,sourceOrder:i}];
+    });
+    return resolvePolicy({tenantId,modelId,additionalModelIds,subject:{tenantId,userId:tenant.principal.userId,groupIds:groups,roles:tenant.principal.roles},pass,policyVersion:1,rules,nowMs:this.#now()});}
+  #policyModels(state:RunState):readonly string[]{return [...new Set(state.multiPlan?.executions.map(execution=>execution.candidate.tenantModelId).filter(id=>id!==state.model.id)??[])].sort();}
   #preflightPolicies(tenant:TenantContext,state:RunState):{outbound:ResolvedPolicySnapshot;file:ResolvedPolicySnapshot;fingerprint:string}{
-    // Follow-up: auto/multi-model routing may change the dispatched model after this outbound snapshot.
-    const groups=this.#groups(tenant),outbound=this.#policy(tenant,groups,state.model.id,'preflight','outbound'),file=this.#policy(tenant,groups,state.model.id,'preflight','file');
+    // A run is checked under the rules of every model it is sent to; the strictest outcome applies.
+    const groups=this.#groups(tenant),additionalModelIds=this.#policyModels(state),outbound=this.#policy(tenant,groups,state.model.id,'preflight','outbound',additionalModelIds),file=this.#policy(tenant,groups,state.model.id,'preflight','file',additionalModelIds);
     const fingerprint=createHash('sha256').update(`${outbound.fingerprint}\n${file.fingerprint}`).digest('hex');
     return {outbound:{...outbound,fingerprint},file:{...file,fingerprint},fingerprint};
   }

@@ -16,7 +16,7 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
 
 ## 它做什麼
 
-每個提示詞在送到供應商之前都會受檢查，每個回覆在送到使用者之前也會受檢查。
+在瀏覽器聊天中，每個提示詞在送到供應商之前都會受檢查，每個回覆在送到使用者之前也會受檢查。
 
 ```
 瀏覽器 → 前置閘道 → 預算保留 → 供應商 → 後置閘道 → 使用者
@@ -43,6 +43,28 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
   畫面建立或解除法律保存，範圍可為整個工作空間、使用者、對話及其附件、專案，或以工作空間時區計算的
   日期範圍。管理員不能建立或解除法律保存。銷毀資料的語句會再次檢查法律保存，因此最後一刻才建立的
   法律保存仍然有效。
+
+## 社群申請與人工審核
+
+在伺服器環境將 `COMMUNITY_TENANT_SLUG` 設為一個既有且啟用中的工作區代稱，重啟服務。留空會關閉註冊。
+設定 SMTP 和預設群組的模型供應商。在建置好的 `server/` 目錄執行 `node dist/scripts/community-check.js`。
+結束碼 2 代表缺少必要設定，包含已儲存的供應商憑證所用的金鑰版本不在目前設定中。這項檢查不會寄信或呼叫付費模型。
+
+1. 分享 `/login?register=community`，申請人填寫姓名和電子郵件。
+2. 在 `/admin/users` 逐筆確認身分，選擇拒絕或核准並寄送邀請。清單可翻頁。未審申請 30 天後失效，遭拒者 24 小時後可重新申請。
+3. 核准後，申請人須透過信中有效期 7 天 的一次性連結設定密碼，才能以一般會員登入。寄送失敗或連結逾期，可在審核清單重寄。程式金鑰另行授權。
+
+本機 SQLite 模擬 5 萬筆已拒絕及 100 筆待審資料，暖機後查詢首頁 100 次，中位數由 5.42 毫秒降至 0.178 毫秒。
+完成後端和前端建置後，在 `server/` 執行下列指令，用模擬郵件和模型驗證申請、聊天、串流及撤銷金鑰。
+
+```sh
+node scripts/community-smoke.mjs
+CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
+```
+
+## 程式金鑰與聊天閘道
+
+營運端可授權工作區擁有者在「設定 → 程式金鑰 → 管理閘道」分配模型與上游金鑰，設定監控、封鎖、政策，以及累計、每日或每月的次數、Token 與費用上限，並核對本月帳單。使用者可建立與撤銷只顯示一次的金鑰。程式可傳送多輪訊息、接收 SSE 串流，並依授權上傳專案附件或執行工具呼叫。請參閱[伺服器設定與呼叫範例](README.md#program-keys-and-the-chat-gateway)。
 
 ## 帳號與存取復原
 
@@ -72,7 +94,7 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
 - Docker 與 Compose 外掛程式。Direct Caddy 模式要求主機 TCP 80/443 與 UDP 443 可用；專用 Tunnel 模式要求
   Engine 28.0.0+、Compose 2.24.4+、Python 3，以及可用的 loopback TCP 18080。
 - 至少一組您自己的 API 供應商憑證。
-- [支援部署標準](docs/SUPPORTED-DEPLOYMENT.md)：v0.1.x 的正式基準，以及客戶／導入夥伴的驗收清單。
+- [支援部署標準](docs/SUPPORTED-DEPLOYMENT.md)：v1.0.x 的正式基準，以及客戶／導入夥伴的驗收清單。
 - [部署指南](docs/DEPLOY.md)：安裝、升級、備份與維運。
 - [Azure](docs/cloud/azure.md)、[AWS](docs/cloud/aws.md)、[Google Cloud](docs/cloud/gcp.md)、
   [Oracle Cloud](docs/cloud/oracle.md) 與[前端代理](docs/cloud/front-door.md)的雲端部署範例。
@@ -96,7 +118,7 @@ origin；客戶核准的 Cloudflare 帳號、Tunnel 憑證、服務與 DNS 仍�
 
 [MIT 授權條款](LICENSE) · [參與貢獻](CONTRIBUTING.zh-TW.md) · [安全性政策](SECURITY.zh-TW.md) ·
 [隱私說明](PRIVACY.zh-TW.md) · [免責聲明](DISCLAIMER.zh-TW.md) · [商標政策](TRADEMARKS.zh-TW.md) ·
-[出口管制說明](EXPORT.md) · [法令遵循指南](docs/compliance/)
+[出口管制說明](EXPORT.md) · [法令遵循指南](docs/compliance/) · [版本紀錄（英文）](CHANGELOG.md)
 
 ## 安全性立場
 

@@ -5,7 +5,7 @@
   "mark": "CA",
   "palette": "blue",
   "default_branch": "main",
-  "verified": "2026-10-23",
+  "verified": "2026-12-23",
   "license": {
     "label": "MIT",
     "href": "LICENSE"
@@ -28,8 +28,8 @@
       "zh": "一起使用 AI，權限與紀錄都清楚。"
     },
     "lede": {
-      "en": "Give employees access to the models their group can use. Inspect requests and responses, reserve budgets before calls, and keep a record of what happened on infrastructure you operate.",
-      "zh": "讓員工使用群組獲准的模型。在呼叫前後檢查內容、事先保留預算，並在自己管理的基礎架構上留下操作紀錄。"
+      "en": "Review new members before they join. Use browser chat or issue revocable keys for multi-turn conversations, SSE, tools and project files.",
+      "zh": "新會員須先經人工審核。可用網頁聊天，也可簽發能撤銷的程式金鑰，支援多輪對話、SSE 串流、工具與專案附件。"
     },
     "primary": {
       "href": {
@@ -58,8 +58,8 @@
         "zh": "使用自己的供應商憑證"
       },
       {
-        "en": "Public source v0.1.0",
-        "zh": "公開原始碼 v0.1.0"
+        "en": "Public source v1.0.0",
+        "zh": "公開原始碼 v1.0.0"
       }
     ],
     "visual": {
@@ -120,8 +120,8 @@
           "zh": "群組權限"
         },
         "body": {
-          "en": "Assign providers and models by group. Owners, administrators, compliance reviewers and members have different capabilities.",
-          "zh": "依群組分配供應商與模型。擁有者、管理員、法遵審核者與成員各有不同權限。"
+          "en": "Approve each application and send a single-use link. Assign providers and models by group. Limit program keys separately.",
+          "zh": "每筆申請核准後寄送一次性啟用連結。依群組指定供應商和模型，另行授權程式金鑰。"
         }
       },
       {
@@ -140,8 +140,8 @@
           "zh": "預算控制"
         },
         "body": {
-          "en": "Reserve spend before a provider request and settle actual usage afterward, including when the browser closes.",
-          "zh": "在請求供應商之前保留費用，之後依實際用量結算，瀏覽器中途關閉也會處理。"
+          "en": "Delegated owners set daily or monthly call, token and cost limits in Settings. Compare local usage with provider statements.",
+          "zh": "獲授權的擁有者可在設定頁限制每日或每月的次數、Token 與費用，並核對供應商帳單。"
         }
       },
       {
@@ -216,19 +216,31 @@
           "zh": "設定"
         },
         "body": {
-          "en": "Create the owner account, configure provider credentials and assign model access.",
-          "zh": "建立擁有者帳號、設定供應商憑證並分配模型權限。"
+          "en": "Sign in as the owner created by the installer. Configure provider credentials and assign model access.",
+          "zh": "以安裝時建立的擁有者帳號登入，設定供應商憑證並分配模型權限。"
         }
       },
       {
         "title": {
-          "en": "Verify",
-          "zh": "確認"
+          "en": "Enable applications if needed",
+          "zh": "視需要開放申請"
         },
         "body": {
-          "en": "Try a bounded workflow and review its budget, content checks and audit records.",
-          "zh": "先試一段有限範圍的工作流程，檢查預算、內容處置與稽核紀錄。"
-        }
+          "en": "Set COMMUNITY_TENANT_SLUG to an active workspace, configure SMTP and restart. Run this from server/. Share /login?register=community and review in /admin/users.",
+          "zh": "指定啟用中的工作區代稱並設定 SMTP，重啟服務後在 server/ 執行檢查。分享 /login?register=community，於 /admin/users 審核。"
+        },
+        "code": "node dist/scripts/community-check.js"
+      },
+      {
+        "title": {
+          "en": "List models and stream a reply",
+          "zh": "列出模型並串流回覆"
+        },
+        "body": {
+          "en": "Create a program key in Settings after an owner grants access. Set BASE and PROGRAM_KEY, then replace MODEL with a returned ID.",
+          "zh": "擁有者授權後，在設定建立程式金鑰。設定 BASE 與 PROGRAM_KEY，將 MODEL 換成查到的模型 ID。"
+        },
+        "code": "curl -fsS \"$BASE/api/gateway/v1/models\" -H \"Authorization: Bearer $PROGRAM_KEY\"\ncurl -fsSN \"$BASE/api/gateway/v1/chat/completions\" \\\n  -H \"Authorization: Bearer $PROGRAM_KEY\" -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"stream\":true}'"
       }
     ]
   },
@@ -242,8 +254,8 @@
       "zh": "公開原始碼，自行部署使用。"
     },
     "intro": {
-      "en": "Version 0.1.0 is available as source. There is no tagged product release or hosted service supplied by this repository.",
-      "zh": "目前以原始碼提供 0.1.0，尚無加上 tag 的產品發行版，也不由這個儲存庫提供託管服務。"
+      "en": "Version 1.0.0 is the first tagged release. Install it from source on a server you operate; this repository does not supply a hosted service.",
+      "zh": "1.0.0 是第一個加上 tag 的發行版。請以原始碼安裝在自己管理的主機上；這個儲存庫不提供託管服務。"
     },
     "works": [
       {
@@ -276,7 +288,7 @@
         "en": "Version",
         "zh": "版本"
       },
-      "value": "0.1.0 (source)"
+      "value": "1.0.0"
     },
     {
       "label": {
@@ -304,14 +316,14 @@
         "en": "Reviewed",
         "zh": "查核日期"
       },
-      "value": "2026-10-23"
+      "value": "2026-12-23"
     }
   ],
   "links": [
     {
       "href": {
         "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.md",
-        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.md"
+        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.zh-TW.md"
       },
       "label": {
         "en": "Privacy",
@@ -321,12 +333,139 @@
     {
       "href": {
         "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.md",
-        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.md"
+        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/SECURITY.zh-TW.md"
       },
       "label": {
         "en": "Security",
         "zh": "安全"
       }
     }
-  ]
+  ],
+  "architecture": {
+    "kicker": {
+      "en": "Chat gateway",
+      "zh": "聊天閘道"
+    },
+    "title": {
+      "en": "How a program reaches a model",
+      "zh": "程式如何呼叫模型"
+    },
+    "nodes": [
+      {
+        "name": {
+          "en": "Program key",
+          "zh": "程式金鑰"
+        },
+        "lines": [
+          {
+            "en": "Check active membership, grant and model access",
+            "zh": "確認帳號啟用狀態、金鑰授權及模型權限"
+          }
+        ]
+      },
+      {
+        "name": {
+          "en": "Workspace",
+          "zh": "工作空間"
+        },
+        "core": true,
+        "lines": [
+          {
+            "en": "Check policy, reserve budget and settle token usage",
+            "zh": "檢查政策、預留預算並結算 Token 用量"
+          }
+        ]
+      },
+      {
+        "name": {
+          "en": "Provider pool",
+          "zh": "供應商金鑰池"
+        },
+        "lines": [
+          {
+            "en": "Choose by priority or at random within quota",
+            "zh": "依優先順序或隨機選用有額度的金鑰"
+          }
+        ]
+      }
+    ],
+    "return": {
+      "en": "Apply output rules and settle usage before returning the answer.",
+      "zh": "套用輸出規則並結算用量，再回傳答案。"
+    },
+    "principles": {
+      "title": {
+        "en": "What stays on the server",
+        "zh": "哪些資料留在伺服器"
+      },
+      "items": [
+        {
+          "en": "Programs receive an issued key. Provider credentials stay in the server environment.",
+          "zh": "程式只取得核發的金鑰，上游憑證留在伺服器環境。"
+        },
+        {
+          "en": "Enforce, observe or skip tenant rules per grant. Chat records remain available.",
+          "zh": "可依授權強制執行、只觀察或略過租戶規則。系統仍保留對話紀錄。"
+        },
+        {
+          "en": "Local test on 96,000 code points across 31 runs. Median normalization time fell from 21.58 ms to 11.04 ms.",
+          "zh": "本機以 96,000 個碼點測量 31 次，正規化耗時中位數由 21.58 毫秒降至 11.04 毫秒。"
+        },
+        {
+          "en": "Plain stream tail, 96,000 mixed code points. Local median over 41 runs fell from 0.916 to 0.024 ms.",
+          "zh": "96,000 個混合碼點的純文字串流尾段處理，本機 41 次測量中位數由 0.916 降至 0.024 毫秒。"
+        }
+      ]
+    }
+  },
+  "flow": {
+    "nav": {
+      "en": "Sample walkthrough",
+      "zh": "示範流程"
+    },
+    "kicker": {
+      "en": "Verified in a local test",
+      "zh": "已在本機測試"
+    },
+    "title": {
+      "en": "From a chat decision to its audit record",
+      "zh": "從聊天判定到稽核紀錄"
+    },
+    "intro": {
+      "en": "Local test with simulated mail and model replies. It is not a live trial and does not measure provider billing. With 50,000 rejected applications, the first-page query median fell from 5.42 to 0.178 ms over 100 warm runs.",
+      "zh": "測試使用模擬郵件和模型回覆，並非線上試用，也不代表實際供應商帳單。本機資料庫有 5 萬筆已拒絕申請，暖機後查詢待審首頁 100 次，中位數從 5.42 降到 0.178 毫秒。"
+    },
+    "steps": [
+      {
+        "title": {
+          "en": "An allowed message reaches the model",
+          "zh": "允許的訊息送達模型"
+        },
+        "body": {
+          "en": "A signed-in member sends a sample meeting request. The simulated model replies, and the workspace records the reported usage.",
+          "zh": "已登入的成員送出一則會議範例訊息。模擬模型回覆，工作空間記錄回報的用量。"
+        }
+      },
+      {
+        "title": {
+          "en": "A second message is stopped",
+          "zh": "第二則訊息被攔下"
+        },
+        "body": {
+          "en": "A workspace rule blocks the next sample message before it reaches the model. The member sees that the message was not sent.",
+          "zh": "工作空間規則在下一則範例訊息送往模型前將它攔下，成員會看到訊息未傳送的提示。"
+        }
+      },
+      {
+        "title": {
+          "en": "A reviewer follows the audit trail",
+          "zh": "法遵審核者追查稽核紀錄"
+        },
+        "body": {
+          "en": "A compliance reviewer can export the matching records. An ordinary workspace admin can view them but cannot export them.",
+          "zh": "法遵審核者可以匯出對應紀錄；一般工作空間管理員可以查看，但不能匯出。"
+        }
+      }
+    ]
+  }
 }

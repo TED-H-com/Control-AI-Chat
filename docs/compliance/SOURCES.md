@@ -65,11 +65,26 @@ Accessed 2026-09-28 unless stated otherwise. Legal status descriptions are as of
 
 ## Product source verification
 
-The guides' statements about the software were checked against these source files for this release (v0.1.x):
+The statements about the software in the guides, the project privacy notices and the export-control note were checked against these source files for this release (v1.0.x):
 
 * [`server/src/lib/net/safe-fetch.ts`](../../server/src/lib/net/safe-fetch.ts) — configured model endpoints and guarded administrator-requested URL fetching.
-* [`server/src/app/admin/index.ts`](../../server/src/app/admin/index.ts) — configured SMTP mail send for an administrator-issued credential link.
+* [`server/src/app/admin/index.ts`](../../server/src/app/admin/index.ts) — configured SMTP mail send for an administrator-issued credential link; the application review list and decisions, the UTC expiry in approval invitations, and session revocation on suspension and deprovisioning.
 * [`server/src/lib/email/credential-mail.ts`](../../server/src/lib/email/credential-mail.ts) — workspace name, one-time link and localized expiry fields in credential mail.
+* [`server/src/lib/email/mailer.ts`](../../server/src/lib/email/mailer.ts) — TLS required for SMTP delivery.
+* [`server/src/lib/identity/credential-links.ts`](../../server/src/lib/identity/credential-links.ts) — link lifetimes, SHA-256 token hashing and supersession.
+* [`server/src/app/identity/service.ts`](../../server/src/app/identity/service.ts) — self-service reset throttling, cookies, and the sessions ended by password reset, password change and enabling or disabling TOTP.
+* [`server/src/app/identity/registration.ts`](../../server/src/app/identity/registration.ts) — application fields, client-address digest, per-address limit, 24-hour re-application block, 30-day expiry and batched deletion.
+* [`server/src/lib/migrations/002_gateway_keys.ts`](../../server/src/lib/migrations/002_gateway_keys.ts) through [`009_registration_inbox_order.ts`](../../server/src/lib/migrations/009_registration_inbox_order.ts) — tables added for program keys, gateway usage counters, gateway settings, stream leases and applications.
+* [`server/src/routes/gateway.ts`](../../server/src/routes/gateway.ts) — program-key issuance, hashing and authentication, gateway request handling and the per-request log line.
+* [`server/src/routes/gateway-admin.ts`](../../server/src/routes/gateway-admin.ts) — delegated gateway management, key revocation and the statement request route.
+* [`server/src/routes/gateway-pool.ts`](../../server/src/routes/gateway-pool.ts) — upstream provider keys read from the environment and usage counters per lifetime, UTC day and UTC month.
+* [`server/src/routes/gateway-billing.ts`](../../server/src/routes/gateway-billing.ts) — statement endpoint, credential, parameters and limits.
+* [`server/src/app/chat/service.ts`](../../server/src/app/chat/service.ts) — gate modes for gateway requests and the messages stored for a run.
+* [`server/src/integration-services.ts`](../../server/src/integration-services.ts) — identity audit action names and the account checks applied to program keys.
+* [`server/src/lib/middleware/security-headers.ts`](../../server/src/lib/middleware/security-headers.ts) — Content-Security-Policy.
+* [`server/src/lib/middleware/public-login-rate-limit.ts`](../../server/src/lib/middleware/public-login-rate-limit.ts) — per-address limits for sign-in, forgot-password and reset.
+* [`web/src/appearance/storage.ts`](../../web/src/appearance/storage.ts), [`web/src/i18n/detection.ts`](../../web/src/i18n/detection.ts) and [`web/src/chat/ChatApp.tsx`](../../web/src/chat/ChatApp.tsx) — localStorage keys.
+* [`server/src/lib/identity/tokens.ts`](../../server/src/lib/identity/tokens.ts), [`server/src/lib/identity/mfa.ts`](../../server/src/lib/identity/mfa.ts) and [`server/src/app/chat/approval-envelope.ts`](../../server/src/app/chat/approval-envelope.ts) — HS256 tokens, TOTP and HKDF key derivation named in the export-control note.
 * [`server/src/shared/permissions.ts`](../../server/src/shared/permissions.ts) — seeded permissions and roles.
 * [`server/src/lib/gate/default-policy.ts`](../../server/src/lib/gate/default-policy.ts) — new-organization default policy.
 * [`server/src/lib/gate/vault.ts`](../../server/src/lib/gate/vault.ts) — stateless redaction that retains no original or per-token state.

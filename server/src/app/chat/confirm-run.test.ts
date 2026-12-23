@@ -224,3 +224,41 @@ test('an override that cannot be audited is not granted',async()=>{
   assert.equal(h.decision().status,'awaiting_confirmation','the claim must roll back with the audit append');
   h.database.close();
 });
+
+test('administrator-only warnings reject a member before claiming a run or spending a token',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  const deps={...h.deps,adminOnly:true};
+  const result=await beginWarningConfirmation(deps,h.tenant,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[403,'role_unauthorized']);
+  assert.equal(h.calls.includes('authorize'),false);
+  const admin:TenantContext={...h.tenant,principal:{...h.tenant.principal,roles:['admin']}};
+  assert.equal((await beginWarningConfirmation(deps,admin,h.token)).ok,true);
+});
+
+for(const exit of ['complete','fail','cancel','reject'])test(`confirmed run renews its lease and stops the timer on ${exit}`,async t=>{
+  const h=await harness(),controller=new AbortController();
+  t.after(()=>h.database.close());
+  assert.equal((await beginWarningConfirmation(h.deps,h.tenant,h.token)).ok,true);
+  t.mock.timers.enable({apis:['setInterval']});
+  const renewals:string[]=[];
+  h.deps.chat.heartbeatReservation=async(_tenant,run,reservation)=>{
+    renewals.push(run.id+':'+reservation.id);
+    if(exit==='reject')throw new Error('lease lost');
+  };
+  h.deps.chat.streamProvider=async function*(_tenant,_request,_authorized,signal){
+    t.mock.timers.tick(60_000);await Promise.resolve();
+    signal.throwIfAborted();
+    t.mock.timers.tick(65_000);
+    if(exit==='fail')throw new Error('disconnected');
+    if(exit==='cancel')controller.abort();
+    signal.throwIfAborted();
+    yield{type:'usage',inputTokens:9,outputTokens:3,costUsd:0.01};
+  };
+  const events=await collect(resumeConfirmedRun(h.deps,h.tenant,h.prepared,controller.signal));
+  assert.deepEqual(renewals,Array(exit==='reject'?1:2).fill(h.prepared.run.id+':reservation-1'));
+  assert.equal(events.at(-1)?.event,exit==='complete'?'run.completed':exit==='fail'?'run.failed':'run.cancelled');
+  const count=renewals.length;
+  t.mock.timers.tick(120_000);
+  assert.equal(renewals.length,count);
+});

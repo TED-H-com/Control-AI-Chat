@@ -3,6 +3,8 @@ import type { RouteDefinition } from './definition.js';
 const T='tenant' as const, P='public' as const;
 const j='json' as const, n='none' as const;
 export const routeDefinitions:readonly RouteDefinition[] = [
+  {method:'GET',path:'/auth/community',operation:'auth.community',access:P,body:n},
+  {method:'POST',path:'/auth/community',operation:'auth.communityApply',access:P,body:j,success:202},
   {method:'POST',path:'/auth/login',operation:'auth.login',access:P,body:j},
   {method:'POST',path:'/auth/logout',operation:'auth.logout',access:T,body:j,success:204},
   {method:'POST',path:'/auth/refresh',operation:'auth.refresh',access:P,body:j},
@@ -100,7 +102,6 @@ export const routeDefinitions:readonly RouteDefinition[] = [
   {method:'POST',path:'/admin/violations/:id/due',operation:'admin.violationDue',access:T,permission:'approval:decide',body:j,ifMatch:true,idempotency:true},
   {method:'POST',path:'/admin/violations/:id/notes',operation:'admin.violationNote',access:T,permission:'approval:decide',body:j,ifMatch:true,idempotency:true},
   ...adminDefinitions(),
-  {method:'GET',path:'/jobs/:id',operation:'jobs.get',access:T,body:n},
   {method:'GET',path:'/health/live',operation:'health.live',access:P,body:n},
   {method:'GET',path:'/health/ready',operation:'health.ready',access:'internal',body:n},
 ];
@@ -120,6 +121,8 @@ function adminDefinitions():RouteDefinition[] { return [
   {method:'GET',path:'/admin/settings',operation:'admin.settings.get',access:T,permission:'admin:settings',body:n},
   {method:'PATCH',path:'/admin/settings',operation:'admin.settings.update',access:T,permission:'admin:settings',body:j,ifMatch:true,idempotency:true},
   {method:'POST',path:'/admin/settings/icon',operation:'admin.settings.icon',access:T,permission:'admin:settings',body:'multipart'},
+  {method:'GET',path:'/admin/registrations',operation:'admin.registrations.list',access:T,permission:'admin:users',body:n},
+  {method:'POST',path:'/admin/registrations/:id/decision',operation:'admin.registrations.decide',access:T,permission:'admin:users',body:j,idempotency:true},
   ...resource('/admin/users','admin.users',T,'admin:users','admin:users'),
   {method:'POST',path:'/admin/users/:id/credential-link',operation:'admin.users.credentialLink',access:T,permission:'admin:users',body:j,idempotency:true},
   {method:'POST',path:'/admin/users/:id/force-logout',operation:'admin.users.forceLogout',access:T,permission:'admin:users',body:j,idempotency:true},

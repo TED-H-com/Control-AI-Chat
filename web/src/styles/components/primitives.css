@@ -226,6 +226,25 @@ textarea {
   background: var(--scrim);
 }
 
+/* Preserve the chat overlay layout when the warning enters the native top layer. */
+.ui-warning-modal {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: inherit;
+}
+
+.ui-warning-modal:not([open]) {
+  display: none;
+}
+
+.ui-warning-modal::backdrop {
+  background: transparent;
+}
+
 .ui-modal>div,
 .ui-modal>form,
 .ui-dialog {

@@ -195,6 +195,25 @@ test('only preflight-redacted text reaches the provider, including a retry',asyn
   assert.ok(preflightContexts.at(-1)?.includes(governedAssistantPrompt),'a later run inherits the conversation assistant binding');assert.equal(providerRequests.at(-1)?.messages.some(message=>message.role==='system'),false,'a gate-redacted assistant part is not prepended');redactAssistant=false;
   const unboundAssistant=await app.createRun(tenant,{conversationId:assisted.run.conversationId,content:'explicitly unbound assistant request',assistantId:null,clientRequestId:randomUUID()},'create',{key:'assistant-unbound',requestHash:'1'.repeat(64),method:'POST',path:'/chat/runs'}),unboundVerdict=await app.gate(tenant,{direction:'outbound',text:unboundAssistant.outboundText,runId:unboundAssistant.run.id},new AbortController().signal),unboundReservation=await app.reserveBudget(tenant,unboundAssistant.run);await app.dispatchStarted(tenant,unboundAssistant.run,unboundReservation);for await(const _ of app.streamProvider(tenant,unboundAssistant.providerRequest,{preflightDecisionId:unboundVerdict.decisionId,reservationId:unboundReservation.id,effectiveText:unboundVerdict.effectiveText},new AbortController().signal)){}
   assert.equal(database.prepare('SELECT assistant_id FROM conversations WHERE id=?').pluck().get(assisted.run.conversationId),null,'an explicit null assistantId clears the conversation binding');assert.equal(providerRequests.at(-1)?.messages.some(message=>message.role==='system'),false,'an explicitly unbound run must not inject the old assistant prompt');
+  for(const exit of ['return','throw'])await t.test(`partial provider snapshot is priced on generator ${exit}`,async()=>{
+    const settlements:number[][]=[],signal=new AbortController().signal;
+    const fake:ChatProvider={...provider,async *stream(request){
+      yield{type:'start',requestId:'r',model:request.model,createdAt:now};
+      yield{type:'usage',usage:{inputTokens:1000,outputTokens:0,reasoningTokens:0,cachedInputTokens:0,cacheWriteTokens:0,toolInputTokens:0,totalTokens:1000,estimated:false,source:'provider'}};
+      yield{type:'text_delta',index:0,delta:'partial reply'};
+      throw new Error('interrupted');
+    }};
+    const pooled:TenantContext={...tenant,pool:{exhausted:false,accepts:()=>true,acquire:()=>fake,settle:(tokens,cost)=>{settlements.push([tokens,cost]);}}};
+    const item=await app.createRun(tenant,{content:'partial',modelId,clientRequestId:randomUUID()},'create',{...claim,key:randomUUID()});
+    const pre=await app.gate(tenant,{direction:'outbound',text:item.outboundText,runId:item.run.id},signal),grant=await app.reserveBudget(tenant,item.run);
+    await app.dispatchStarted(tenant,item.run,grant);
+    const stream=app.streamProvider(pooled,item.providerRequest,{preflightDecisionId:pre.decisionId,reservationId:grant.id,effectiveText:pre.effectiveText},signal)[Symbol.asyncIterator]();
+    assert.equal((await stream.next()).value.type,'text');
+    if(exit==='return')await stream.return!();else await assert.rejects(stream.next(),/interrupted/);
+    assert.equal(settlements.length,1);
+    assert.ok(settlements[0]![0]!>=1000+estimateChatInputTokens('partial reply'),JSON.stringify(settlements));
+    assert.ok(settlements[0]![1]!>0);
+  });
   failAfterDelta=true;
   const partialInput={content:'bill partial provider output',modelId,role:'default' as const,tone:'default' as const,clientRequestId:randomUUID()},partialClaim={key:'partial-provider-failure',requestHash:'5'.repeat(64),method:'POST',path:'/chat/runs'};
   const partial=await app.createRun(tenant,partialInput,'create',partialClaim);

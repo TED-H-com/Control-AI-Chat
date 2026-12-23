@@ -18,7 +18,7 @@ a URL; Caddy's ACME traffic in standard mode; and Cloudflare Tunnel traffic in T
 
 ## What it does
 
-Every prompt is inspected before it reaches a provider, and every response is inspected before it
+In browser chat, every prompt is inspected before it reaches a provider, and every response is inspected before it
 reaches the user.
 
 ```
@@ -76,6 +76,192 @@ repeated failures.
   change the role of, or send a link to the owner. Every user, including the owner, can sign out their
   own sessions, and nobody else can sign out the owner.
 
+## Applications with manual approval
+
+Set `COMMUNITY_TENANT_SLUG` in the server environment to one existing active
+workspace slug and restart the service. Leave it empty to keep registration closed.
+Configure SMTP and a provider for the default group. From the built `server/`
+directory, run `node dist/scripts/community-check.js`. Exit 2 means a prerequisite
+is missing, including a stored provider credential whose key version is not
+configured. The check reads configuration without contacting mail or model services.
+
+1. Share `/login?register=community`. Applicants provide a name and email.
+2. Review each address in `/admin/users`. Reject it or approve and email an
+   invitation. Page through large queues. Unreviewed requests expire after
+   30 days. Rejected applicants can reapply after 24 hours.
+3. Only the emailed link activates the approved member. It expires after 7 days.
+   Retry failed or expired invitations from the review list. A member can
+   sign in with a password after activation. Program keys require a separate grant.
+
+On a local SQLite fixture with 50,000 rejected applications and 100 pending,
+the first-page median fell from 5.42 ms to 0.178 ms over 100 warm queries.
+To verify enrollment, chat, streaming and revocation with simulated mail and models,
+run these checks from `server/` after building both server and web.
+
+```sh
+node scripts/community-smoke.mjs
+CHROMIUM=/path/to/chromium node scripts/community-audit.mjs
+```
+
+## Program keys and the chat gateway
+
+A signed-in user can create a program key in **Settings → Program keys** once an
+operator assigns a grant. The gateway is opt-in. With no grants, no user can issue a key.
+
+```text
+program → Bearer key → live account, grant and group access → input policy
+        → budget reservation → upstream quota and selection → provider
+        → output policy → settlement and audit → JSON or SSE
+```
+
+### Configure the server
+
+Enable the provider and grant the user group access to the model first. Configure the workspace provider credential even when the pool supplies a separate key.
+Set these variables in the server environment and restart the service. Replace TENANT,
+USER and MODEL with the workspace, user and tenant model IDs. Use the model ID from
+`GET /api/v1/models`, not a vendor model name. Supply both secrets from your secret
+store. Keep them out of browser builds, source control and logs.
+
+```sh
+export AI_GATEWAY_KEY_PRIMARY="${PRIMARY_SECRET:?}"
+export AI_GATEWAY_KEY_RESERVE="${RESERVE_SECRET:?}"
+export AI_GATEWAY_CONFIG='{"adminTenants":["TENANT"],"upstreams":[{"tenantId":"TENANT","id":"PRIMARY","provider":"openai","priority":1,"quota":500,"period":"month","tokenLimit":2000000,"costLimitMicros":25000000},{"tenantId":"TENANT","id":"RESERVE","provider":"openai","priority":2,"quota":100}],"grants":[{"tenantId":"TENANT","userId":"USER","id":"reports","models":["MODEL"],"upstreams":["PRIMARY","RESERVE"],"strategy":"priority","modules":["models","chat","files","tools"],"gate":"enforce","monitor":true,"blocked":false}]}'
+```
+
+- Each upstream ID names a server variable with prefix `AI_GATEWAY_KEY_`. Use unique
+  uppercase IDs and distinct secrets. Pool providers are `openai`, `anthropic`, `google`
+  and `xai`. Omitting the grant's `upstreams` uses the workspace's existing provider
+  resolution without a pool quota.
+- Lower priority numbers go first. With `strategy: "random"` each eligible slot
+  has an equal chance. Selection skips keys without enough remaining allowance.
+  The server counts dispatch attempts, including failures, by tenant and upstream
+  ID. Secret rotation preserves the counters. `period` accepts `lifetime` (default),
+  `day` or `month`, with boundaries at midnight UTC.
+- `quota` bounds calls. Optional `tokenLimit` and `costLimitMicros` bound total
+  tokens and estimated provider spend in millionths of a US dollar. SQLite reserves
+  capacity before dispatch, including the permitted output. Settlement adjusts
+  the original window to measured or estimated usage. In-flight reservations can
+  temporarily exhaust a key. A crash before settlement leaves the reservation
+  counted. Check provider statements before increasing a limit.
+- A grant binds a user to model IDs. `modules` defaults to `["models","chat"]`.
+  A grant keeps a model that is disabled later. Calls to that model are refused
+  until it is enabled again, and other settings can still be saved.
+  Add `files` or `tools` explicitly. Set `blocked` to suspend all keys for a grant.
+  A suspended key works again when unblocked. Revoke it for permanent removal.
+- `gate` defaults to `enforce`. Browser confirmation and approval actions block program
+  calls. `monitor` mode turns tenant interventions into flags. `off` skips tenant rules.
+  Both relaxed modes can send sensitive text to a provider. Use relaxed modes only for explicitly approved workloads.
+  The separate boolean `monitor` controls gateway request logs with tenant, key ID,
+  grant, module and status. Turning it off leaves chat history, accounting and core
+  audit records in place.
+
+### Delegate management and check spend
+
+Add the workspace ID to `adminTenants` only when its owners may change quotas,
+model access, monitoring and gate enforcement. Leave this array empty to keep
+configuration under operator control. The operator provisions upstream credentials
+and their provider and tenant bindings on the server.
+
+1. Open **Settings → Program keys → Manage gateway** as a delegated owner.
+   Select a user, at least one model and corresponding upstream, then set modules,
+   route, gate, monitoring and limits. Save changes. A stale revision returns 409.
+2. After the first save, the stored tenant policy takes precedence over the initial
+   grant list. Removing a grant or assigning it to another user revokes its keys.
+   Removing delegation from a tenant with a stored policy suspends program access.
+3. **Monthly statement** compares local month-to-date cost with the upstream report.
+   The statement API reports reservations for calls still in flight separately as
+   `pendingMicros` and leaves them out of the local total; the management screen
+   does not show them.
+   For OpenAI set `AI_GATEWAY_BILLING_TOKEN_PRIMARY` to a separate billing credential
+   and `AI_GATEWAY_BILLING_KEY_ID_PRIMARY` to the vendor key ID. The
+   [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs)
+   supplies spend. For other billing sources set `AI_GATEWAY_BILLING_URL_PRIMARY`
+   and the billing token. This fixed HTTPS endpoint receives a Bearer GET with
+   `start_time` and `end_time` in Unix seconds. Return JSON such as
+   `{"spentMicros":600,"balanceMicros":4400}`. Balance may be null. Replace
+   `PRIMARY` with the slot ID. Reports do not change workspace budgets or limits.
+
+The owner API uses session authentication, a trusted Origin on writes and
+`GET` / `PUT /api/v1/gateway/admin`. Save the returned `revision`, `grants` and
+`upstreams` together. Use `DELETE /api/v1/gateway/admin/keys/{id}` for revocation
+and `GET /api/v1/gateway/admin/billing/{slot}` for reconciliation.
+
+Set `WARNING_CONFIRMATION_ADMIN_ONLY=true` to limit browser warning overrides to
+owners and administrators. The default preserves existing member confirmations.
+Escape dismisses the warning and returns keyboard focus to the message composer.
+
+### Make a request
+
+Choose **Create key** next to the grant. Save the token immediately in the program's
+secret store. Only the digest is stored. Revoke unused keys in Settings. Each user
+can hold up to 20 keys. The browser management endpoints use session authentication
+at `/api/v1/gateway/keys` with GET, POST and DELETE by ID.
+
+```sh
+# Set BASE to the application origin and PROGRAM_KEY to the issued token.
+curl -fsS "$BASE/api/gateway/v1/models" -H "Authorization: Bearer $PROGRAM_KEY"
+curl -fsS "$BASE/api/gateway/v1/chat/completions" \
+  -H "Authorization: Bearer $PROGRAM_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"MODEL","messages":[{"role":"user","content":"Summarize this note."}],"stream":false}'
+```
+
+Read `choices[0].message.content` and `usage`. Send up to 128 messages containing
+at most 100,000 text characters in total. Place an optional system or developer
+message first, then user and assistant turns. End with a user message or the
+results of all pending calls. Each request supplies its own history.
+
+```sh
+curl -fsSN "$BASE/api/gateway/v1/chat/completions" \
+  -H "Authorization: Bearer $PROGRAM_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"MODEL","stream":true,"messages":[{"role":"user","content":"Suggest a city."},{"role":"assistant","content":"Taipei."},{"role":"user","content":"Which month is best?"}]}'
+
+curl -fsS "$BASE/api/gateway/v1/files" -H "Authorization: Bearer $PROGRAM_KEY" \
+  -F "projectId=$PROJECT_ID" -F "file=@report.txt"
+```
+
+- **SSE** reads `choices[0].delta`, the final usage and `data: [DONE]`.
+  A request that fails before any output returns an HTTP status with a JSON
+  error instead of a stream: 401 for a revoked token, 403 for denied access or
+  a policy stop, 429 for throttling or an exhausted allowance and 502 for a
+  provider failure. Once output has started, check for an `error` frame before
+  `[DONE]`. Cancelling the stream aborts generation.
+- **Finish reasons** are `stop`, `length`, `content_filter` and `tool_calls` in
+  both formats. A function call cut short by `length` or `content_filter` is
+  refused, and a reply the provider ended without a usable reason is an error,
+  not a completion.
+- **Files** require the caller's project and file permissions. Include
+  `"fileIds":["FILE_ID"]` in a completion after a ready upload. Up to ten
+  distinct files from one project share the browser's extraction and policy checks.
+- **Functions** use a tool-capable model and add the following fields. The client
+  validates the requested arguments and decides whether to run the function.
+  Return the assistant message with `tool_calls`, followed by one
+  `{"role":"tool","tool_call_id":"CALL_ID","content":"Sunny"}` per call.
+  The gateway checks each call before release and passes results as quoted
+  conversation data. Use `"tool_choice":"none"` to disable new calls.
+
+```json
+{"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto"}
+```
+
+From `server/`, run `npm run build && node scripts/gateway-smoke.mjs` to exercise
+local owner login, delegation, file upload, streaming, concurrency, reconciliation
+and revocation with simulated provider responses. From `web/`, set `CHROMIUM` to
+a Chromium executable and run `node scripts/gateway-admin-audit.mjs` and
+`node scripts/warning-keyboard-audit.mjs` for the browser checks.
+
+### Gate performance
+
+The gate collects detector evidence before computing the final verdict. Cancellation
+stops dispatch, and normalization preserves original Unicode spans without building
+an array per character. In a local Node 24.22.1 benchmark of 96,000 mixed code
+points, median normalization time fell from 21.58 ms to 11.04 ms over 31 measured
+runs after 10 warmups. This measures normalization alone.
+
+Direct sends and warning confirmations now share the same gated output path.
+For a plain stream of 96,000 mixed code points, the median time to split the
+held suffix fell from 0.91564 to 0.02396 ms across 41 measured runs. This
+local benchmark excludes network latency and model generation.
+
 ## What you need
 
 - One Linux `amd64` or `arm64` host you control. Ubuntu Server 24.04 LTS is the reference OS.
@@ -93,7 +279,7 @@ repeated failures.
   Dedicated Tunnel mode requires Engine 28.0.0+, Compose 2.24.4+, Python 3, and free loopback TCP
   18080.
 - At least one API-provider credential of your own.
-- [Supported Deployment Standard](docs/SUPPORTED-DEPLOYMENT.md), the normative v0.1.x baseline and
+- [Supported Deployment Standard](docs/SUPPORTED-DEPLOYMENT.md), the normative v1.0.x baseline and
   customer/implementation-partner acceptance checklist.
 - [Message Dispatch and Routing Architecture](docs/DISPATCH.md) for developers.
 - [Deployment guide](docs/DEPLOY.md) for installation, upgrades, backup, and operations.
@@ -123,7 +309,7 @@ memory—none of which exists on an edge or serverless runtime.
 
 [MIT License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 [Privacy](PRIVACY.md) · [Disclaimer](DISCLAIMER.md) · [Trademarks](TRADEMARKS.md) ·
-[Export notice](EXPORT.md) · [Compliance guides](docs/compliance/)
+[Export notice](EXPORT.md) · [Compliance guides](docs/compliance/) · [Changelog](CHANGELOG.md)
 
 ## Security posture
 

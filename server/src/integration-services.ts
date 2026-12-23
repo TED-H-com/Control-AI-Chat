@@ -50,7 +50,7 @@ export const retentionPolicy=createTenantRetentionPolicy(db);
 export const audit = createAuditService({database:db,ipHmacKey:key('ip'),transcriptKey:tenantId=>key(`transcript:${tenantId}`),retentionPolicy});
 
 function body(request:RouteRequest):Record<string,unknown> { return typeof request.body==='object'&&request.body!==null ? request.body as Record<string,unknown> : {}; }
-function principal(userId:string,tenantId:string,sessionId:string):RequestPrincipal|null {
+export function principal(userId:string,tenantId:string,sessionId:string):RequestPrincipal|null {
   const account=db.prepare<[string,string],{user_status:string;tenant_status:string}>('SELECT u.status user_status,t.status tenant_status FROM users u JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=? AND u.id=? AND u.deleted_at IS NULL').get(tenantId,userId);
   if(!account||account.user_status!=='active'||account.tenant_status!=='active')return null;
   const rows=db.prepare<[string,string],{role:string;permission_key:string|null}>(`SELECT r.key role,rp.permission_key FROM user_roles ur JOIN roles r ON r.id=ur.role_id LEFT JOIN role_permissions rp ON rp.role_id=r.id WHERE ur.tenant_id=? AND ur.user_id=?`).all(tenantId,userId);
@@ -270,11 +270,14 @@ const assistantDraft=createAssistantDraftAdapter({database:db,audit,hmacKey:key(
 const approvalPayloadKey=key('approval-payload');
 const chat=createGovernedChatApplication({database:db,gate,providers,tenantProviders,audit,approvalPayloadKey,multiModelResultKey:key('multi-model-result')});
 export const approvalReleaseWorker=new ApprovalReleaseWorker({database:db,gate,providers,tenantProviders,audit,approvalPayloadKey});
-const auditRoutes=createAuditRouteAdapter({database:db,cursorKey:key('audit-cursor'),ipHmacKey:key('ip'),idempotencyHmacKey:key('approval-decision-idempotency'),exportDirectory:`${config.uploadDir}/audit-exports`,audit,approvalReleaseAvailable:approvalReleaseWorker.available,approvalReleaseQueue:approvalReleaseWorker});
+export const auditExportDirectory=`${config.uploadDir}/audit-exports`;
+const auditRoutes=createAuditRouteAdapter({database:db,cursorKey:key('audit-cursor'),ipHmacKey:key('ip'),idempotencyHmacKey:key('approval-decision-idempotency'),exportDirectory:auditExportDirectory,audit,approvalReleaseAvailable:approvalReleaseWorker.available,approvalReleaseQueue:approvalReleaseWorker});
 const violationTriage=createViolationTriageAdapter({database:db,audit,idempotencyHmacKey:key('violation-triage-idempotency'),approvalReleaseAvailable:approvalReleaseWorker.available});
 approvalReleaseWorker.start();
 if(config.nodeEnv==='production'&&chat.constructor.name!=='GovernedChatApplication')throw new Error('Refusing to boot production with prototype chat services');
 // Resolve through the same chat policy path that minted the token. This makes any security-relevant
 // effective-rule change invalidate a pending warning before the run can resume.
-const confirmations:ConfirmRunDependencies={database:db,chat,audit,warningSecret,policyFingerprint:tenant=>chat.policyFingerprint(tenant)};
+const confirmationPolicy=process.env.WARNING_CONFIRMATION_ADMIN_ONLY??'false';
+if(!['true','false'].includes(confirmationPolicy))throw new Error('WARNING_CONFIRMATION_ADMIN_ONLY must be true or false');
+const confirmations:ConfirmRunDependencies={adminOnly:confirmationPolicy==='true',database:db,chat,audit,warningSecret,policyFingerprint:tenant=>chat.policyFingerprint(tenant)};
 export const services:ApiRouteServices={execute,chat,confirmations};

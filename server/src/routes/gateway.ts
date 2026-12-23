@@ -1,0 +1,257 @@
+import { GatewayTools,toolHistory } from './gateway-tools.js';
+import { mountAdmin,type GatewayConfig,type Grant } from './gateway-admin.js';
+import { createHash,randomBytes,randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
+import { Hono } from 'hono';
+import type { RequestPrincipal,TenantId,StreamEvent } from '../shared/api.js';
+import type { ChatMessage } from '../lib/providers/types.js';
+import type { TenantContext } from '../lib/http/index.js';
+import { RateLimiter } from '../lib/governance/rateLimit.js';
+import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
+import { createChatRoutes,type ChatPipelineServices } from './chat.js';
+import { mountDefinitions } from './http.js';
+import { routeDefinitions } from './catalog.js';
+import type { RouteEnv,RouteServices } from './types.js';
+
+interface Options {
+  db:Database.Database;
+  chat:ChatPipelineServices;
+  files?:RouteServices;
+  forTenant:(scope:{tenantId:TenantId})=>TenantContext['db'];
+  principal:(user:string,tenant:string,session:string)=>RequestPrincipal|null;
+  config:GatewayConfig;
+}
+type KeyRow={id:string;tenant_id:string;user_id:string;grant_id:string};
+const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
+const error=(message:string)=>({error:{message,type:'gateway_error'}});
+
+export function mountGateway(app:Hono<RouteEnv>,{db,chat,files,forTenant,principal,config}:Options){
+  const {current,canManage}=mountAdmin(app,db,config);
+  const owns=(g:Grant,p:RequestPrincipal)=>g.tenantId===p.tenantId&&g.userId===p.userId;
+  const path='/api/v1/gateway/keys';
+  app.use(path+'/*',async(c,next)=>{
+    c.header('Cache-Control','no-store');
+    if(!c.get('principal')?.permissions.has('chat:use'))return c.json(error('Sign in required'),403);
+    await next();
+  });
+  app.get(path,c=>{
+    const p=c.get('principal');
+    const keys=db.prepare('SELECT id,grant_id AS grantId,created_at AS createdAt FROM gateway_keys WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC').all(p.tenantId,p.userId);
+    return c.json({keys,canManage:canManage(p),grants:[...current(p.tenantId).values()].filter(g=>!g.blocked&&owns(g,p)).map(({id,models})=>({id,models}))});
+  });
+  app.post(path,async c=>{
+    const p=c.get('principal');
+    const body=await c.req.json().catch(()=>null);
+    const grant=current(p.tenantId).get(body?.grant);
+    if(!grant||grant.blocked||!owns(grant,p))return c.json(error('Grant unavailable'),403);
+    const id=randomUUID(),token='gw_'+randomBytes(32).toString('base64url');
+    const result=db.prepare(`INSERT INTO gateway_keys(id,tenant_id,user_id,grant_id,digest,created_at)
+      SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM gateway_keys WHERE tenant_id=? AND user_id=?)<20`)
+      .run(id,p.tenantId,p.userId,grant.id,digest(token),Date.now(),p.tenantId,p.userId);
+    if(!result.changes)return c.json(error('Revoke an existing key first'),409);
+    return c.json({id,token},201);
+  });
+  app.delete(path+'/:id',c=>{
+    const p=c.get('principal');
+    db.prepare('DELETE FROM gateway_keys WHERE tenant_id=? AND user_id=? AND id=?').run(p.tenantId,p.userId,c.req.param('id'));
+    return c.body(null,204);
+  });
+
+  const runs=new Hono<RouteEnv & {Bindings:{tenant:TenantContext}}>();
+  runs.use('*',async(c,next)=>{
+    const tenant=c.env.tenant;
+    c.set('tenant',tenant);
+    c.set('principal',tenant.principal);
+    c.set('requestId',tenant.requestId);
+    await next();
+  });
+  runs.use('*',governanceRateLimit(new RateLimiter(db)));
+  runs.route('/',createChatRoutes(chat));
+  if(files){
+    const uploads=new Hono<RouteEnv>();
+    mountDefinitions(uploads,files,routeDefinitions.filter(d=>d.operation==='files.upload'));
+    runs.route('/',uploads);
+  }
+  runs.onError((_e,c)=>c.json(error('Chat unavailable'),502));
+  const base='/api/gateway/v1';
+  const auth=db.prepare<[string],KeyRow>('SELECT id,tenant_id,user_id,grant_id FROM gateway_keys WHERE digest=?');
+  function authenticate(header:string|undefined){
+    const token=/^Bearer (gw_[\w-]{43})$/i.exec(header??'')?.[1];
+    const key=token&&auth.get(digest(token));
+    if(!key)return null;
+    const grant=current(key.tenant_id).get(key.grant_id);
+    const p=grant&&principal(key.user_id,key.tenant_id,key.id);
+    if(!grant||!p?.permissions.has('chat:use')||!owns(grant,p))return null;
+    const gatewayAuthorized=()=>{
+      if(current(key.tenant_id).get(key.grant_id)!==grant)return false;
+      if(!db.prepare('SELECT 1 FROM gateway_keys WHERE tenant_id=? AND id=? AND user_id=? AND grant_id=?')
+        .get(key.tenant_id,key.id,key.user_id,key.grant_id))return false;
+      return principal(key.user_id,key.tenant_id,key.id)?.permissions.has('chat:use')===true;
+    };
+    return {grant,p,gatewayAuthorized};
+  }
+  const api=new Hono<{Variables:{access:NonNullable<ReturnType<typeof authenticate>>}}>();
+  api.use('*',async(c,next)=>{
+    c.header('Cache-Control','no-store');
+    const access=authenticate(c.req.header('Authorization'));
+    if(!access)return c.json(error('Invalid key'),401);
+    const {grant,p}=access;
+    const module=c.req.path===base+'/models'?'models':c.req.path===base+'/files'?'files':'chat';
+    if(grant.blocked||(grant.modules&&!grant.modules.includes(module))){
+      c.res=c.json(error('Access denied'),403);
+    }else{
+      c.set('access',access);
+      await next();
+    }
+    if(grant.monitor!==false)console.info(JSON.stringify({event:'gateway.request',tenant:p.tenantId,
+      key:p.sessionId,grant:grant.id,module,status:c.res.status}));
+  });
+  api.get('/models',c=>c.json({object:'list',data:c.get('access').grant.models.map(id=>({id,object:'model'}))}));
+  api.post('/files',async c=>{
+    const {grant,p}=c.get('access');
+    if(!files||!grant.modules?.includes('files'))return c.json(error('File uploads unavailable'),403);
+    const requestId=randomUUID();
+    const tenant:TenantContext={principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const type=c.req.header('Content-Type')??'';
+    if(!/^multipart\/form-data;/i.test(type))return c.json(error('Expected multipart form data'),400);
+    return runs.request('/files',{method:'POST',signal:c.req.raw.signal,
+      headers:{'Content-Type':type,'Idempotency-Key':requestId},body:await c.req.arrayBuffer()},{tenant});
+  });
+  api.post('/chat/completions',async c=>{
+    const {grant,p}=c.get('access');
+    const body=await c.req.json().catch(()=>null);
+    if(!body||typeof body.model!=='string'||!Array.isArray(body.messages)||body.messages.length<1||body.messages.length>128
+      ||(body.stream!==undefined&&typeof body.stream!=='boolean')||Object.keys(body).some(k=>!['model','messages','stream','fileIds','tools','tool_choice'].includes(k))){
+      return c.json(error('Expected a model and up to 128 text messages ending with a user message'),400);
+    }
+    if(!grant.models.includes(body.model))return c.json(error('Model unavailable'),403);
+    if(body.fileIds!==undefined){
+      if(!grant.modules?.includes('files')||!p.permissions.has('file:read'))return c.json(error('Attachments unavailable'),403);
+      if(!Array.isArray(body.fileIds)||body.fileIds.length>10||body.fileIds.some((id:unknown)=>typeof id!=='string'||!id))return c.json(error('Invalid file IDs'),400);
+    }
+    let tools:GatewayTools|undefined;
+    if(body.tools!==undefined||body.tool_choice!==undefined||body.messages.some((m:{role?:string})=>m?.role==='tool')){
+      if(!grant.modules?.includes('tools'))return c.json(error('Tools unavailable'),403);
+      try{
+        if(!['none','auto'].includes(body.tool_choice??'auto'))throw new Error();
+        if(body.tools!==undefined&&body.tool_choice!=='none')tools=new GatewayTools(body.tools);
+        body.messages=toolHistory(body.messages);
+      }catch{return c.json(error('Invalid tool definition or result'),400)}
+    }
+    if(body.messages.at(-1)?.role!=='user')return c.json(error('Expected a user message or tool result'),400);
+    const gatewayHistory:ChatMessage[]=[];
+    if(tools)gatewayHistory.push({role:'system',content:[{type:'text',text:tools.schema}]});
+    let characters=0;
+    for(const [i,message] of body.messages.entries()){
+      if(!message||typeof message.content!=='string'||!message.content.trim()
+        ||!['system','developer','user','assistant'].includes(message.role)
+        ||(i>0&&(message.role==='system'||message.role==='developer'))
+        ||Object.keys(message).some(k=>k!=='role'&&k!=='content')
+        ||(characters+=message.content.length)>100_000)return c.json(error('Invalid chat history'),400);
+      if(i<body.messages.length-1)gatewayHistory.push({role:message.role,content:[{type:'text',text:message.content}]});
+    }
+    const requestId=randomUUID();
+    const pool=grant.assignment?.(body.model,p.sessionId);
+    const tenant:TenantContext={gatewayAuthorized:c.get('access').gatewayAuthorized,gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
+    const disconnect=new AbortController();
+    const signal=AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]);
+    const response=await runs.request('/chat/runs',{method:'POST',signal,
+      headers:{'Content-Type':'application/json','Idempotency-Key':requestId},
+      body:JSON.stringify({modelId:body.model,mode:'single',fileIds:body.fileIds,content:body.messages.at(-1).content,clientRequestId:requestId})
+    },{tenant});
+    if(!response.ok||!response.body){
+      await response.body?.cancel();
+      const retry=response.headers.get('Retry-After');
+      if(response.status===429&&retry)c.header('Retry-After',retry);
+      return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
+    }
+    const reader=response.body.getReader();
+    const cancelReader=()=>{void reader.cancel().catch(()=>{})};
+    if(signal.aborted)cancelReader();
+    else signal.addEventListener('abort',cancelReader,{once:true});
+    function release(){signal.removeEventListener('abort',cancelReader);reader.releaseLock()}
+    const decoder=new TextDecoder();
+    const meta={id:'chatcmpl-'+requestId,created:Math.floor(Date.now()/1000),model:body.model};
+    type Completed=Extract<StreamEvent,{event:'run.completed'}>['data'];
+    let completion:Completed|undefined,denied=false,budget=false;
+    async function consume(emit?:(data:unknown)=>void,untilOutput=false){
+      // The internal chat route emits one complete SSE frame per enqueue.
+      for(;;){
+        const item=await reader.read();
+        if(item.done)break;
+        const frame=decoder.decode(item.value);
+        const event=frame.match(/\nevent: ([^\n]+)\n/)?.[1];
+        if(!event)continue;
+        const data=JSON.parse(frame.split('\ndata: ')[1]!);
+        if(event==='run.status'&&(data.status==='awaiting_confirmation'||data.status==='awaiting_approval'))denied=true;
+        if(event==='run.failed'&&data.error.code==='BUDGET_HARD_LIMIT')budget=true;
+        if(event==='run.failed'&&data.error.code==='GATE_BLOCKED')denied=true;
+        if(event==='run.completed')completion=data as Completed;
+        if(event==='assistant.delta')emit?.({content:data.text});
+        if(untilOutput&&(event==='assistant.delta'||completion))break;
+      }
+      return completion;
+    }
+    function finish({finishReason}:Completed){
+      if(finishReason==='unknown'||finishReason==='error')return null;
+      if(tools?.calls.size)return 'tool_calls';
+      return finishReason==='length'||finishReason==='content_filter'?finishReason:'stop';
+    }
+    function usage({usage:u}:Completed){
+      return {prompt_tokens:u.inputTokens,completion_tokens:u.outputTokens,total_tokens:u.totalTokens};
+    }
+    function failure(){
+      if(budget)return error('Budget limit exceeded');
+      return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
+    }
+    function refused(){
+      const status=budget||pool?.exhausted?429:denied?403:502;
+      const retry=response.headers.get('Retry-After');
+      if(status===429&&retry)c.header('Retry-After',retry);
+      return c.json(failure(),status);
+    }
+    if(body.stream){
+      let first:unknown;
+      // Commit the event stream only once there is output or a usable completion, so a request that
+      // fails before producing anything is answered with an HTTP status instead of an in-stream error.
+      try{
+        const result=await consume(delta=>{first=delta},true);
+        if(!first&&(!result||!finish(result))){release();return refused()}
+      }catch{disconnect.abort();release();return refused()}
+      const encoder=new TextEncoder();
+      let cancelled=false;
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller){
+          const send=(value:unknown)=>{
+            if(!cancelled)controller.enqueue(encoder.encode('data: '+(value==='[DONE]'?value:JSON.stringify(value))+'\n\n'));
+          };
+          const chunk=(delta:unknown,done?:Completed)=>send({...meta,object:'chat.completion.chunk',
+            choices:[{index:0,delta,finish_reason:done?finish(done):null}],...(done?{usage:usage(done)}:{})});
+          try{
+            chunk({role:'assistant'});
+            if(first)chunk(first);
+            const result=await consume(delta=>chunk(delta));
+            if(result&&finish(result)){
+              if(tools?.calls.size)chunk({tool_calls:[...tools.calls.values()].map((call,index)=>({...call,index}))});
+              chunk({},result);
+            }
+            else send(failure());
+          }catch{disconnect.abort();send(error('Chat failed'))}
+          finally{
+            if(!cancelled){send('[DONE]');controller.close()}
+            release();
+          }
+        },
+        cancel(){cancelled=true;disconnect.abort()}
+      }),{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no'}});
+    }
+    try{
+      const result=await consume();
+      if(!result||!finish(result))return refused();
+      return c.json({...meta,object:'chat.completion',choices:[{index:0,finish_reason:finish(result),
+        message:{role:'assistant',content:result.message.content,...(tools?.calls.size?{tool_calls:[...tools.calls.values()]}:{})}}],usage:usage(result)});
+    }catch{disconnect.abort();return refused()}
+    finally{release()}
+  });
+  app.route(base,api);
+}

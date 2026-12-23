@@ -32,9 +32,59 @@ export function governanceRateLimit(limiter:GovernanceRateLimiter,audit?:Pick<Au
       }
     }
     try{await next()}catch(error){if(lease)limiter.releaseStream(lease.id,Date.now());throw error}
-    if(lease)c.res=leaseResponse(c.res,lease,limiter);
+    if(lease)c.res=leaseResponse(c.res,lease,limiter,c.req.raw.signal);
   };
 }
 
-function isSseRoute(method:string,path:string):boolean{return(method==='POST'&&/\/chat\/runs(?:\/regenerate|\/edit-resend)?$/.test(path))||(method==='GET'&&/\/chat\/runs\/[^/]+\/events$/.test(path))}
-function leaseResponse(response:Response,lease:StreamLease,limiter:GovernanceRateLimiter):Response{if(!response.body){limiter.releaseStream(lease.id,Date.now());return response}const reader=response.body.getReader();let released=false,lastHeartbeat=Date.now();const release=():void=>{if(!released){released=true;limiter.releaseStream(lease.id,Date.now())}};const body=new ReadableStream<Uint8Array>({async pull(controller){try{const item=await reader.read();if(item.done){release();controller.close()}else{const now=Date.now();if(now-lastHeartbeat>=10_000){limiter.heartbeat(lease.id,now);lastHeartbeat=now}controller.enqueue(item.value)}}catch(error){release();controller.error(error)}},async cancel(reason){release();await reader.cancel(reason)}});return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers})}
+function isSseRoute(method:string,path:string):boolean {
+  return (method==='POST'&&/\/(?:chat\/runs(?:\/regenerate|\/edit-resend)?|gate\/confirmations\/[^/]+)$/.test(path))
+    ||(method==='GET'&&/\/chat\/runs\/[^/]+\/events$/.test(path));
+}
+
+function leaseResponse(response:Response,lease:StreamLease,limiter:GovernanceRateLimiter,signal:AbortSignal):Response {
+  if(!response.body){limiter.releaseStream(lease.id,Date.now());return response}
+  const reader=response.body.getReader();
+  let released=false;
+  let heartbeat:ReturnType<typeof setInterval>|undefined;
+  const release=()=>{
+    if(released)return;
+    released=true;
+    clearInterval(heartbeat);
+    signal.removeEventListener('abort',onAbort);
+    limiter.releaseStream(lease.id,Date.now());
+  };
+  let output:ReadableStreamDefaultController<Uint8Array>;
+  const onAbort=()=>{
+    if(released)return;
+    output.close();
+    void reader.cancel(signal.reason).catch(()=>console.warn('Stream cancellation failed'));
+    release();
+  };
+  const body=new ReadableStream<Uint8Array>({
+    start(controller){
+      output=controller;
+      if(signal.aborted){onAbort();return}
+      signal.addEventListener('abort',onAbort,{once:true});
+      // A quiet model must keep its own lease even before it emits its first delta.
+      heartbeat=setInterval(()=>{
+        try{limiter.heartbeat(lease.id,Date.now())}
+        catch(error){
+          controller.error(error);
+          void reader.cancel(error).catch(()=>console.warn('Expired stream cancellation failed'));
+          release();
+        }
+      },10_000);
+      heartbeat.unref();
+    },
+    async pull(controller){
+      try{
+        const item=await reader.read();
+        if(released)return;
+        if(item.done){release();controller.close()}
+        else controller.enqueue(item.value);
+      }catch(error){release();controller.error(error)}
+    },
+    async cancel(reason){try{release()}finally{await reader.cancel(reason)}}
+  });
+  return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
+}

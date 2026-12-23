@@ -1,6 +1,6 @@
 # Deploying Control AI Chat
 
-[`SUPPORTED-DEPLOYMENT.md`](SUPPORTED-DEPLOYMENT.md) is the normative v0.1.x customer and
+[`SUPPORTED-DEPLOYMENT.md`](SUPPORTED-DEPLOYMENT.md) is the normative v1.0.x customer and
 implementation-partner baseline. This guide is the operating procedure for that standard; a
 successful installer exit is not a substitute for its acceptance gates.
 
@@ -252,6 +252,26 @@ Maintainers can also run `scripts/rotation-rehearsal.sh` for a destructive-but-d
 rehearsal of provider credential-key rotation from committed `HEAD`, including the early-removal
 refusal, the recovery from it, and a clean startup once the rotation has actually run.
 
+### Owner sign-in when MFA is enabled
+
+The verifier can complete password-only bootstrap sign-in. On an existing deployment, it reports
+`administrator MFA required` after the expected account's password step and exits nonzero. This
+does not indicate that sign-in failed or that acceptance passed. Retain the preceding platform,
+Compose, readiness and trusted HTTPS results from this run. Do not treat a different login error
+as an MFA challenge.
+
+Let the customer owner complete the normal browser sign-in and their own MFA on the recorded
+application origin. While signed in, verify the following and record only the outcomes:
+
+1. `/api/v1/auth/me` returns HTTP 200 for the intended owner and lists `owner` in the workspace
+   membership roles.
+2. `/admin` opens the authorized admin console, not a sign-in screen.
+3. `/api/v1/audit/integrity` returns `valid: true` and an integer `checkedRows` greater than zero.
+
+Record the revision, UTC verification time, and outcome for each gate. Keep unfinished checks
+marked unverified. Never disable MFA for acceptance or copy passwords, second factors, session
+cookies, or challenge tickets into the hand-off.
+
 ## Lost access
 
 In production, `APP_ORIGIN` is required at startup and is used to build setup and password-reset
@@ -435,7 +455,8 @@ that the running app actually mounts that project's exact named volume before de
 
 After restore, run the HTTPS smoke test, open a previously uploaded attachment, verify one configured
 provider without replacing its credential, and inspect the audit-integrity status in the admin
-console. Protect and expire database, filesystem, and hypervisor snapshots under the same retention
+console. For an MFA-enrolled owner, complete the [owner-led browser checks](#owner-sign-in-when-mfa-is-enabled).
+Protect and expire database, filesystem, and hypervisor snapshots under the same retention
 policy.
 
 ## Rotating `PROVIDER_CREDENTIAL_KEY`
@@ -511,7 +532,7 @@ attribution cannot distinguish them.
 ## Unsupported reference: running without Docker
 
 This appendix is implementation reference only. A non-Docker installation is **not** a conforming
-v0.1.x customer or partner deployment, is not accepted by `scripts/verify-install.sh`, and requires
+v1.0.x customer or partner deployment, is not accepted by `scripts/verify-install.sh`, and requires
 an explicit architecture and support exception. For development or evaluation, install Node.js 24 and Caddy. Build the web and server packages, provide the production variables from `.env.example`, and
 give the service a single writable data directory for the SQLite database and uploads.
 The app still requires `PROXY_SHARED_SECRET`; expose that same value to Caddy's environment so its

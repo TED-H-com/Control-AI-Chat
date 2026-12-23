@@ -2,9 +2,8 @@ import type Database from 'better-sqlite3';
 import type { AuditService } from '../../lib/audit/index.js';
 import { redeemWarningConfirmation, verifyWarningToken, type WarningConfirmation, type WarningRejection } from '../../lib/gate/warning-confirmation.js';
 import { errorEnvelope, type TenantContext } from '../../lib/http/index.js';
-import type { ChatPipelineServices, ChatReservation } from '../../routes/chat.js';
-import type { ChatRun, ErrorCode, Message, StreamEvent, UsageSummary } from '../../shared/api.js';
-import { planStreamRelease, StreamProtectionAccumulator } from './stream-release.js';
+import { startReservationHeartbeat,streamAuthorized,type ChatPipelineServices,type ChatReservation } from './pipeline.js';
+import type { ChatRun, ErrorCode, Message, StreamEvent } from '../../shared/api.js';
 import {governedPipelineError} from './pipeline-error.js';
 
 /**
@@ -33,10 +32,11 @@ export interface ConfirmRunDependencies {
   /** Must return the fingerprint of the policy snapshot the gate would resolve *now*, from the same
    *  source that minted the token — a fingerprint computed any other way rejects every confirmation. */
   readonly policyFingerprint:(tenant:TenantContext)=>string;
+  readonly adminOnly?:boolean;
   readonly now?:()=>number;
 }
 
-export type ConfirmationRefusal=WarningRejection|'run_expired';
+export type ConfirmationRefusal=WarningRejection|'run_expired'|'role_unauthorized';
 export interface RefusedConfirmation { readonly ok:false; readonly reason:ConfirmationRefusal; readonly status:400|403|404|409; readonly code:ErrorCode; readonly message:string }
 export type ConfirmationOutcome={readonly ok:true;readonly prepared:PreparedRun;readonly confirmation:WarningConfirmation}|RefusedConfirmation;
 
@@ -48,6 +48,7 @@ const REFUSALS:Readonly<Record<ConfirmationRefusal,{status:400|403|404|409;code:
   policy_changed:{status:409,code:'CONFLICT',message:'Policy changed after the warning. Send the message again'},
   unknown_decision:{status:404,code:'RESOURCE_NOT_FOUND',message:'The policy decision was not found'},
   already_confirmed:{status:409,code:'CONFLICT',message:'This confirmation was already used'},
+  role_unauthorized:{status:403,code:'FORBIDDEN',message:'Warning confirmation is unavailable for this role'},
   run_expired:{status:409,code:'CONFLICT',message:'The warned message is no longer waiting to be sent. Send it again'},
 };
 /**
@@ -56,6 +57,10 @@ const REFUSALS:Readonly<Record<ConfirmationRefusal,{status:400|403|404|409;code:
  * can no longer act on does not leave a spent token and an audit trail that reads like a send.
  */
 export async function beginWarningConfirmation(deps:ConfirmRunDependencies,tenant:TenantContext,token:string):Promise<ConfirmationOutcome> {
+  const {permissions,roles}=tenant.principal;
+  if(!permissions.has('chat:use')||!roles.length||(deps.adminOnly&&!roles.some(role=>role==='owner'||role==='admin'))){
+    return {ok:false,...REFUSALS.role_unauthorized,reason:'role_unauthorized'};
+  }
   const now=(deps.now??Date.now)(),fingerprint=deps.policyFingerprint(tenant);
   const verified=verifyWarningToken(token,{secret:deps.warningSecret,userId:tenant.principal.userId,policyFingerprint:fingerprint,nowMs:now});
   if (!verified.ok) return {ok:false,...REFUSALS[verified.reason],reason:verified.reason};
@@ -84,7 +89,9 @@ export async function beginWarningConfirmation(deps:ConfirmRunDependencies,tenan
 }
 
 /** Streams the resumed run. Mirrors the /chat/runs pipeline event for event; the caller frames and persists. */
-export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:TenantContext,prepared:PreparedRun,signal:AbortSignal):AsyncGenerator<StreamEvent> {
+export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:TenantContext,prepared:PreparedRun,parent:AbortSignal):AsyncGenerator<StreamEvent> {
+  const controller=new AbortController(),signal=AbortSignal.any([parent,controller.signal]);
+  let stopHeartbeat:(()=>void)|undefined;
   const services=deps.chat,runId=prepared.run.id,messageId=prepared.assistant.id;
   let reservation:ChatReservation|null=null,delivered=0;
   try {
@@ -113,41 +120,14 @@ export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:Ten
     }
     if(pre.action==='redact'||pre.action==='mask')yield {event:'gate.notice',data:{runId,direction:pre.direction??'outbound',action:pre.action,decisionId:pre.decisionId,protectedItemCount:pre.protectedItemCount,message:pre.message}};
     reservation=await services.reserveBudget(tenant,prepared.run);
+    stopHeartbeat=startReservationHeartbeat(services,tenant,prepared.run,reservation,signal,()=>controller.abort());
     await services.dispatchStarted(tenant,prepared.run,reservation);
     yield {event:'run.status',data:{runId,status:'streaming'}};
     yield {event:'message.created',data:{runId,message:prepared.assistant}};
-    let rawTail='',text='',index=0,lastType:'text'|'reasoning'='text',usage:UsageSummary|null=null;const protection=new StreamProtectionAccumulator<Awaited<ReturnType<typeof services.gate>>>();
-    const notice=(result:Awaited<ReturnType<typeof services.gate>>,releasedCount:number):StreamEvent|null=>{
-      const effective=protection.observe(result,releasedCount);return effective?{event:'gate.notice',data:{runId,direction:effective.direction??'inbound',action:effective.action,decisionId:effective.decisionId,protectedItemCount:effective.protectedItemCount,message:effective.message}}:null;
-    };
-    for await (const chunk of services.streamProvider(tenant,prepared.providerRequest,{preflightDecisionId:pre.decisionId,reservationId:reservation.id,effectiveText:pre.effectiveText},signal)) {
-      if (chunk.type==='usage') { usage={inputTokens:chunk.inputTokens,outputTokens:chunk.outputTokens,totalTokens:chunk.inputTokens+chunk.outputTokens,costUsd:chunk.costUsd,modelId:prepared.assistant.modelId!,provider:prepared.assistant.provider!,budgetWarnings:[]}; continue; }
-      // The same seam as the unconfirmed pipeline in routes/chat.ts: one holdback buffer served both
-      // kinds, so reasoning and answer were concatenated and then cut by code-point count instead of
-      // at the boundary between them, and the model's chain-of-thought was persisted as its reply.
-      if (chunk.type!==lastType&&rawTail) {
-        const boundary=await services.gate(tenant,{direction:'inbound',text:rawTail,runId},signal);
-        if (boundary.action==='block'||boundary.action==='require_approval'||boundary.action==='warn'){const gateNotice=notice(boundary,0);if(gateNotice)yield gateNotice;throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}
-        const release=planStreamRelease(rawTail,boundary,true),gateNotice=notice(boundary,release.protectedItemCount);if(gateNotice)yield gateNotice;
-        if (release.displayText) { if(lastType==='text')text+=release.displayText; delivered+=Array.from(release.displayText).length; yield delta(lastType,runId,messageId,index++,release.displayText); }
-        rawTail=release.rawTail;
-      }
-      rawTail+=chunk.text; lastType=chunk.type;
-      const scanned=await services.gate(tenant,{direction:'inbound',text:rawTail,runId},signal);
-      if (scanned.action==='block'||scanned.action==='require_approval'||scanned.action==='warn'){const gateNotice=notice(scanned,0);if(gateNotice)yield gateNotice;throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}
-      const release=planStreamRelease(rawTail,scanned),gateNotice=notice(scanned,release.protectedItemCount);if(gateNotice)yield gateNotice;
-      if (release.displayText) { if(chunk.type==='text')text+=release.displayText; delivered+=Array.from(release.displayText).length; yield delta(lastType,runId,messageId,index++,release.displayText); }
-      rawTail=release.rawTail;
+    for await(const event of streamAuthorized(services,tenant,prepared,pre,reservation,signal,true)){
+      if(event.event==='assistant.delta'||event.event==='reasoning.delta')for(const _ of event.data.text)delivered++;
+      yield event;
     }
-    if (!usage) throw new Error('Provider ended without usage');
-    const finalScan=await services.gate(tenant,{direction:'inbound',text:rawTail,runId},signal);
-    if (finalScan.action==='block'||finalScan.action==='require_approval'||finalScan.action==='warn'){const gateNotice=notice(finalScan,0);if(gateNotice)yield gateNotice;throw Object.assign(new Error('Inbound response blocked'),{code:'GATE_BLOCKED'});}
-    const release=planStreamRelease(rawTail,finalScan,true),tail=release.displayText,gateNotice=notice(finalScan,release.protectedItemCount);if(gateNotice)yield gateNotice;if(lastType==='text')text+=tail;
-    const completed=await services.complete(tenant,prepared.run,prepared.assistant,text,usage,reservation,protection.protectedItemCount);
-    await services.audit(tenant,prepared.run,'success',{inputTokens:usage.inputTokens,outputTokens:usage.outputTokens,costUsdMicros:Math.round(usage.costUsd*1_000_000),confirmedWarning:true});
-    if (tail) yield delta(lastType,runId,messageId,index++,tail);
-    yield {event:'usage.summary',data:{runId,usage}};
-    yield {event:'run.completed',data:{runId,conversationId:prepared.run.conversationId,message:completed,usage}};
   } catch (error) {
     const cancelled=signal.aborted,api=governedPipelineError(error,tenant.requestId,cancelled,prepared.mode??'auto');
     await services.fail(tenant,prepared.run,reservation,api,{partialMessageId:messageId});
@@ -157,9 +137,5 @@ export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:Ten
     catch (auditError) { console.error(`AUDIT GAP run=${runId} tenant=${tenant.principal.tenantId} deliveredCodePoints=${delivered}: the confirmed run streamed output but no completion or failure record could be written`,auditError); }
     if (cancelled) yield {event:'run.cancelled',data:{runId,partialMessageId:messageId,usage:null}};
     else yield {event:'run.failed',data:{runId,error:api,partialMessageId:messageId}};
-  }
-}
-
-function delta(kind:'text'|'reasoning',runId:string,messageId:string,index:number,text:string):StreamEvent {
-  return kind==='text'?{event:'assistant.delta',data:{runId,messageId,index,text}}:{event:'reasoning.delta',data:{runId,messageId,index,text,visibility:'user'}};
+  } finally { stopHeartbeat?.(); }
 }
