@@ -82,7 +82,8 @@ Set `COMMUNITY_TENANT_SLUG` in the server environment to one existing active
 workspace slug and restart the service. Leave it empty to keep registration closed.
 Configure SMTP and a provider for the default group. From the built `server/`
 directory, run `node dist/scripts/community-check.js`. Exit 2 means a prerequisite
-is missing. The check reads configuration without contacting mail or model services.
+is missing, including a stored provider credential that the configured keys cannot
+decrypt. The check reads configuration without contacting mail or model services.
 
 1. Share `/login?register=community`. Applicants provide a name and email.
 2. Review each address in `/admin/users`. Reject it or approve and email an
@@ -143,6 +144,8 @@ export AI_GATEWAY_CONFIG='{"adminTenants":["TENANT"],"upstreams":[{"tenantId":"T
   temporarily exhaust a key. A crash before settlement leaves the reservation
   counted. Check provider statements before increasing a limit.
 - A grant binds a user to model IDs. `modules` defaults to `["models","chat"]`.
+  A grant keeps a model that is disabled later. Calls to that model are refused
+  until it is enabled again, and other settings can still be saved.
   Add `files` or `tools` explicitly. Set `blocked` to suspend all keys for a grant.
   A suspended key works again when unblocked. Revoke it for permanent removal.
 - `gate` defaults to `enforce`. Browser confirmation and approval actions block program
@@ -166,6 +169,8 @@ and their provider and tenant bindings on the server.
    grant list. Removing a grant or assigning it to another user revokes its keys.
    Removing delegation from a tenant with a stored policy suspends program access.
 3. **Monthly statement** compares local month-to-date cost with the upstream report.
+   Reservations for calls still in flight are listed separately as `pendingMicros`
+   and left out of the local total.
    For OpenAI set `AI_GATEWAY_BILLING_TOKEN_PRIMARY` to a separate billing credential
    and `AI_GATEWAY_BILLING_KEY_ID_PRIMARY` to the vendor key ID. The
    [Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs)
@@ -214,9 +219,14 @@ curl -fsS "$BASE/api/gateway/v1/files" -H "Authorization: Bearer $PROGRAM_KEY" \
 ```
 
 - **SSE** reads `choices[0].delta`, the final usage and `data: [DONE]`.
-  Check for an `error` frame even after HTTP 200. Cancelling the stream aborts
-  generation. A revoked token returns 401, denied access 403, and throttling or
-  exhausted allowance 429 before streaming starts.
+  A request that fails before any output returns an HTTP status with a JSON
+  error instead of a stream: 401 for a revoked token, 403 for denied access or
+  a policy stop, 429 for throttling or an exhausted allowance and 502 for a
+  provider failure. Once output has started, check for an `error` frame before
+  `[DONE]`. Cancelling the stream aborts generation.
+- **Finish reasons** are `stop`, `length`, `content_filter` and `tool_calls` in
+  both formats. A reply the provider ended without a usable reason is an error,
+  not a completion.
 - **Files** require the caller's project and file permissions. Include
   `"fileIds":["FILE_ID"]` in a completion after a ready upload. Up to ten
   distinct files from one project share the browser's extraction and policy checks.
@@ -297,7 +307,7 @@ memory—none of which exists on an edge or serverless runtime.
 
 [MIT License](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 [Privacy](PRIVACY.md) · [Disclaimer](DISCLAIMER.md) · [Trademarks](TRADEMARKS.md) ·
-[Export notice](EXPORT.md) · [Compliance guides](docs/compliance/)
+[Export notice](EXPORT.md) · [Compliance guides](docs/compliance/) · [Changelog](CHANGELOG.md)
 
 ## Security posture
 

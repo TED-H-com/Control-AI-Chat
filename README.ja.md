@@ -48,7 +48,7 @@ ACME 通信、および Tunnel モードの Cloudflare Tunnel 通信です。
 
 サーバーの `COMMUNITY_TENANT_SLUG` に既存の有効なワークスペースのスラッグを指定して再起動します。空欄なら登録は無効です。
 SMTP と既定グループのモデルプロバイダーを設定し、ビルド済みの `server/` で `node dist/scripts/community-check.js` を実行します。
-終了コード 2 は設定不足を示します。メール送信や有料モデルの呼び出しは行いません。
+終了コード 2 は設定不足を示します。保存済みのプロバイダー認証情報を現在の鍵で復号できない場合も含みます。メール送信や有料モデルの呼び出しは行いません。
 
 1. `/login?register=community` で氏名とメールアドレスを入力します。
 2. 管理者は `/admin/users` の一覧で各申請を確認し、却下するか承認して招待を送信します。次のページも確認してください。未審査の申請は 30 日で失効し、却下後は 24 時間で再申請できます。
@@ -121,7 +121,7 @@ Cloudflare や Vercel は、DNS、CDN、TLS を提供するフロントドアと
 
 [MIT License](LICENSE) · [コントリビューション](CONTRIBUTING.ja.md) · [セキュリティ](SECURITY.ja.md) ·
 [プライバシー](PRIVACY.ja.md) · [免責事項](DISCLAIMER.ja.md) · [商標ポリシー](TRADEMARKS.ja.md) ·
-[輸出管理に関する注意](EXPORT.md) · [コンプライアンスガイド](docs/compliance/)
+[輸出管理に関する注意](EXPORT.md) · [コンプライアンスガイド](docs/compliance/) · [変更履歴（英語）](CHANGELOG.md)
 
 ## セキュリティについて
 

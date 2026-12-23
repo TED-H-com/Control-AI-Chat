@@ -48,7 +48,7 @@ Tunnel 模式下的 Cloudflare Tunnel 流量。
 
 在伺服器環境將 `COMMUNITY_TENANT_SLUG` 設為一個既有且啟用中的工作區代稱，重啟服務。留空會關閉註冊。
 設定 SMTP 和預設群組的模型供應商。在建置好的 `server/` 目錄執行 `node dist/scripts/community-check.js`。
-結束碼 2 代表缺少必要設定。這項檢查不會寄信或呼叫付費模型。
+結束碼 2 代表缺少必要設定，包含已儲存的供應商憑證無法用目前設定的金鑰解密。這項檢查不會寄信或呼叫付費模型。
 
 1. 分享 `/login?register=community`，申請人填寫姓名和電子郵件。
 2. 在 `/admin/users` 逐筆確認身分，選擇拒絕或核准並寄送邀請。清單可翻頁。未審申請 30 天後失效，遭拒者 24 小時後可重新申請。
@@ -118,7 +118,7 @@ origin；客戶核准的 Cloudflare 帳號、Tunnel 憑證、服務與 DNS 仍�
 
 [MIT 授權條款](LICENSE) · [參與貢獻](CONTRIBUTING.zh-TW.md) · [安全性政策](SECURITY.zh-TW.md) ·
 [隱私說明](PRIVACY.zh-TW.md) · [免責聲明](DISCLAIMER.zh-TW.md) · [商標政策](TRADEMARKS.zh-TW.md) ·
-[出口管制說明](EXPORT.md) · [法令遵循指南](docs/compliance/)
+[出口管制說明](EXPORT.md) · [法令遵循指南](docs/compliance/) · [版本紀錄（英文）](CHANGELOG.md)
 
 ## 安全性立場
 

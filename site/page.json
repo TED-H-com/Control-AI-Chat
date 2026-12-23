@@ -5,7 +5,7 @@
   "mark": "CA",
   "palette": "blue",
   "default_branch": "main",
-  "verified": "2026-12-22",
+  "verified": "2026-12-23",
   "license": {
     "label": "MIT",
     "href": "LICENSE"
@@ -58,8 +58,8 @@
         "zh": "使用自己的供應商憑證"
       },
       {
-        "en": "Public source v0.1.0",
-        "zh": "公開原始碼 v0.1.0"
+        "en": "Public source v1.0.0",
+        "zh": "公開原始碼 v1.0.0"
       }
     ],
     "visual": {
@@ -254,8 +254,8 @@
       "zh": "公開原始碼，自行部署使用。"
     },
     "intro": {
-      "en": "Version 0.1.0 is available as source. There is no tagged product release or hosted service supplied by this repository.",
-      "zh": "目前以原始碼提供 0.1.0，尚無加上 tag 的產品發行版，也不由這個儲存庫提供託管服務。"
+      "en": "Version 1.0.0 is the first tagged release. Install it from source on a server you operate; this repository does not supply a hosted service.",
+      "zh": "1.0.0 是第一個加上 tag 的發行版。請以原始碼安裝在自己管理的主機上；這個儲存庫不提供託管服務。"
     },
     "works": [
       {
@@ -288,7 +288,7 @@
         "en": "Version",
         "zh": "版本"
       },
-      "value": "0.1.0 (source)"
+      "value": "1.0.0"
     },
     {
       "label": {
@@ -316,7 +316,7 @@
         "en": "Reviewed",
         "zh": "查核日期"
       },
-      "value": "2026-12-22"
+      "value": "2026-12-23"
     }
   ],
   "links": [
@@ -432,8 +432,8 @@
       "zh": "從聊天判定到稽核紀錄"
     },
     "intro": {
-      "en": "Local test with simulated mail and model replies. With 50,000 rejected applications, the first-page query median fell from 5.42 to 0.178 ms over 100 warm runs.",
-      "zh": "測試使用模擬郵件和模型回覆。本機資料庫有 5 萬筆已拒絕申請，暖機後查詢待審首頁 100 次，中位數從 5.42 降到 0.178 毫秒。"
+      "en": "Local test with simulated mail and model replies. It is not a live trial and does not measure provider billing. With 50,000 rejected applications, the first-page query median fell from 5.42 to 0.178 ms over 100 warm runs.",
+      "zh": "測試使用模擬郵件和模型回覆，並非線上試用，也不代表實際供應商帳單。本機資料庫有 5 萬筆已拒絕申請，暖機後查詢待審首頁 100 次，中位數從 5.42 降到 0.178 毫秒。"
     },
     "steps": [
       {

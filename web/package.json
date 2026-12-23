@@ -1,6 +1,6 @@
 {
   "name": "control-ai-chat-web",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -25,6 +25,6 @@
     "playwright-core": "1.54.2",
     "tsx": "^4.20.5",
     "typescript": "^5.7.2",
-    "vite": "^6.0.6"
+    "vite": "^6.4.6"
   }
 }
