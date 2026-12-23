@@ -195,3 +195,18 @@ test('Gemini calls retain distinct identities across chunks and turns',async t=>
   }
   assert.equal(new Set(ids).size,4);
 });
+
+test('Gemini thinking tokens count as output and are priced once',async t=>{
+  const {createGeminiProvider}=await import('./gemini.js'),{quoteCost}=await import('./metering.js');
+  const usageMetadata={promptTokenCount:100,candidatesTokenCount:20,thoughtsTokenCount:1000};
+  const sse='data: '+JSON.stringify({usageMetadata,candidates:[{finishReason:'STOP'}]})+'\n\n';
+  t.mock.method(globalThis,'fetch',async()=>new Response(sse,{headers:{'Content-Type':'text/event-stream'}}));
+  let measured;
+  for await(const event of createGeminiProvider('fixture-local').stream({...request(),provider:'google',protocol:'google_generate_content'})){
+    if(event.type==='usage')measured=event.usage;
+  }
+  assert.ok(measured);
+  assert.deepEqual([measured.inputTokens,measured.outputTokens,measured.reasoningTokens,measured.totalTokens],[100,1020,1000,1120]);
+  const price={id:'price-1',inputMicrosPerMillion:2_000_000,outputMicrosPerMillion:8_000_000,reasoningMicrosPerMillion:8_000_000,cacheReadMicrosPerMillion:0,cacheWriteMicrosPerMillion:0,toolMicrosPerCall:0};
+  assert.equal(quoteCost(measured,price).totalMicros,100*2+1020*8);
+});

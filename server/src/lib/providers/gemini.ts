@@ -126,7 +126,7 @@ export function createGeminiProvider(
           if (u)
             yield {
               type: "usage",
-              usage: usage(u.promptTokenCount, u.candidatesTokenCount, {
+              usage: usage(u.promptTokenCount, (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0), {
                 reasoningTokens: u.thoughtsTokenCount ?? 0,
                 cachedInputTokens: u.cachedContentTokenCount ?? 0,
               }),
