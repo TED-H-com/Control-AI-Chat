@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../../lib/unicode.js';
 import {createHmac,randomUUID} from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type {RouteRequest,RouteResult} from '../../routes/types.js';
@@ -23,7 +24,7 @@ export function communityRegistration(db:Database.Database,request:RouteRequest,
   if(!target)return error(503,'SERVICE_UNAVAILABLE','Registration is unavailable');
   const input=request.body as Record<string,unknown>|null;
   const email=typeof input?.email==='string'?normalizeEmail(input.email):'';
-  const name=typeof input?.displayName==='string'?input.displayName.normalize('NFC').trim():'';
+  const name=typeof input?.displayName==='string'?normalizeBounded(input.displayName,'NFC').trim():'';
   const [local,domain]=email.split('@');
   if(email.length>254||!local||!domain||local.length>64||local.startsWith('.')||local.endsWith('.')||local.includes('..')||
     !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(email)||

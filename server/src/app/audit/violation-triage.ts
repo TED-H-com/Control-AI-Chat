@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../../lib/unicode.js';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { AuditService, AuditTransaction } from '../../lib/audit/index.js';
@@ -320,7 +321,7 @@ function triageStatus(value:unknown):ViolationTriageStatus {if(typeof value!=='s
 function writtenReason(value:unknown):string{return boundedText(value,'reason',10,1000,8000);}
 function boundedText(value:unknown,name:string,min:number,max:number,maxBytes=16_000):string {
   if(typeof value!=='string')throw new TypeError(`${name} must be text`);
-  const normalized=value.normalize('NFC').replace(/\r\n?/gu,'\n')
+  const normalized=normalizeBounded(value,'NFC').replace(/\r\n?/gu,'\n')
     .replace(/(?:authorization|proxy-authorization)\s*[:=][^\n]*/giu,'[REDACTED:credential]')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu,' ');
   const text=scrubSecrets(normalized).replace(/[^\S\n]+/gu,' ').trim();

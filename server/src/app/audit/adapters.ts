@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../../lib/unicode.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -665,7 +666,7 @@ function decide(deps:AuditAdapterDependencies,request:RouteRequest,expiry:Expiry
 
 function approvalDecisionReason(value:unknown):string{
   if(typeof value!=='string')throw new TypeError('A written reason of 10 to 1000 characters is required');
-  const reason=value.normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f]/gu,' ').replace(/\s+/gu,' ').trim(),length=Array.from(reason).length;
+  const reason=normalizeBounded(value,'NFC').replace(/[\u0000-\u001f\u007f-\u009f]/gu,' ').replace(/\s+/gu,' ').trim(),length=Array.from(reason).length;
   if(length<10||length>1000)throw new TypeError('A written reason of 10 to 1000 characters is required');
   return scrubSecrets(reason);
 }

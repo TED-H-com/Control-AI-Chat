@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../unicode.js';
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { TenantId } from "../../shared/types.js";
@@ -295,7 +296,7 @@ export class AuditSearch {
  * tenant is present both in MATCH (to prune the index) and as a relational equality in the query.
  */
 function textMatch(tenantId: TenantId, input: string): string | null {
-  const normalized = input.normalize("NFKC");
+  const normalized = normalizeBounded(input,"NFKC");
   if ([...normalized].length > MAX_SEARCH_CODE_POINTS)
     throw new TypeError(`text must be at most ${MAX_SEARCH_CODE_POINTS} characters`);
   const terms = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];

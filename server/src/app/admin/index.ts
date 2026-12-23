@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../../lib/unicode.js';
 import {APPLICATION_TTL_MS,registrationTarget} from '../identity/registration.js';
 import { PROVIDERS } from '../../lib/providers/registry.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -202,7 +203,7 @@ const locale=(value:unknown,name:string):Locale => {const parsed=s(value,name,10
 const optionalLocale=(value:unknown,name:string):Locale|null|undefined => value===undefined?undefined:value===null?null:locale(value,name);
 const optionalQuery=(value:string|undefined,name:string,max:number):string|null => {
   if(value===undefined||value.trim()==='')return null;
-  const parsed=value.trim().normalize('NFC');
+  const parsed=normalizeBounded(value.trim(),'NFC');
   if(parsed.length>max)throw new AdminError(422,`${name} must be at most ${max} characters`);
   return parsed;
 };
@@ -1033,7 +1034,7 @@ function customTermsOperation(op:string,r:RouteRequest,t:TenantDb,i:Body,at:numb
   let incoming:string[];
   if(op.endsWith('.delete'))incoming=Array.isArray(i.terms)?i.terms as string[]:[i.term as string];
   else {if(!CUSTOM_TERM_ACTIONS.includes(i.action as CustomTermAction))throw new AdminError(422,`action must be one of ${CUSTOM_TERM_ACTIONS.join(', ')}`,undefined,'custom_terms_action_invalid');if(!Array.isArray(i.terms)||i.terms.length<1)throw new AdminError(422,'terms must contain at least one term',undefined,'custom_terms_required');incoming=i.terms as string[]}
-  const normalized=[...new Set(incoming.map(value=>typeof value==='string'?value.trim().normalize('NFC'):'').filter(Boolean))];
+  const normalized=[...new Set(incoming.map(value=>typeof value==='string'?normalizeBounded(value.trim(),'NFC'):'').filter(Boolean))];
   if(!normalized.length)throw new AdminError(422,'At least one non-blank term is required',undefined,'custom_terms_blank');
   for(const term of normalized)if(term.length<2||term.length>256)throw new AdminError(422,'Each term must be between 2 and 256 characters',undefined,'custom_term_length');
   let detector=t.get(sx.customTermsDetector),rules=t.all(sx.customTermsRules);

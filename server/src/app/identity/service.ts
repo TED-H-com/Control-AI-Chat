@@ -1,3 +1,4 @@
+import { normalizeBounded } from '../../lib/unicode.js';
 import {communityRegistration,registrationTarget} from './registration.js';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
@@ -225,7 +226,7 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     preferences:{density:row.density,colorMode:row.color_mode,locale:row.locale},mfa:{enabled:row.totp_enabled_at!==null},sessionId:t.principal.sessionId,
    }};
   }
-  if(operation==='identity.updateMe'){const t=tenant(request),name=text(input.displayName,'displayName').normalize('NFC').slice(0,200);forTenant({tenantId:t.principal.tenantId}).run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET display_name=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,name,at,t.principal.userId);return{body:{id:t.principal.userId,displayName:name}};}
+  if(operation==='identity.updateMe'){const t=tenant(request),name=normalizeBounded(text(input.displayName,'displayName'),'NFC').slice(0,200);forTenant({tenantId:t.principal.tenantId}).run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET display_name=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,name,at,t.principal.userId);return{body:{id:t.principal.userId,displayName:name}};}
   if(operation==='identity.sessions'){const t=tenant(request),rows=forTenant({tenantId:t.principal.tenantId}).all(db.prepare<[TenantId,string],SessionListRow>('SELECT id,auth_method,created_at,last_seen_at,expires_at,revoked_at,user_agent FROM sessions WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC'),t.principal.userId);return{body:{items:rows.map(r=>({...r,current:r.id===t.principal.sessionId}))}};}
   if(operation==='identity.revokeSession'){const t=tenant(request),id=text(request.params.id,'id');const owned=forTenant({tenantId:t.principal.tenantId}).get(db.prepare<[TenantId,string,string],{id:string}>('SELECT id FROM sessions WHERE tenant_id=? AND id=? AND user_id=?'),id,t.principal.userId);if(!owned)throw new IdentityError('NOT_FOUND','Session not found');revokeSession(db,t.principal.tenantId,id,'user_revoked');await httpAudit(request,t.principal.tenantId,'auth.session_revoked',t.principal.userId,id,{});return{status:204};}
   if(operation==='identity.revokeOthers'){const t=tenant(request);const revoked=revokeOtherSessions(forTenant({tenantId:t.principal.tenantId}),t.principal.userId,t.principal.sessionId,at,'revoke_others');await httpAudit(request,t.principal.tenantId,'auth.sessions_revoked',t.principal.userId,null,{count:revoked});return{body:{revoked}};}
