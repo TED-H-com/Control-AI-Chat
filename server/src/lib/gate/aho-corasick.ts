@@ -1,7 +1,53 @@
 export interface AhoMatch { readonly termId:number;readonly start:number;readonly end:number }
-interface Node { next:Map<string,number>;fail:number;outputs:number[] }
+// `terms` are the terms that end at a node. `suffix` is the nearest node on its failure path where a term
+// ends, so that the matcher walks from hit to hit instead of copying every shorter hit into every node.
+interface Node { next:Map<string,number>;fail:number;terms:number[];suffix:number }
 export class AhoCorasick {
-  readonly #nodes:Node[]=[{next:new Map(),fail:0,outputs:[]}]; readonly #lengths:number[]=[];
-  constructor(terms:readonly string[]){terms.forEach((term,id)=>{const cps=Array.from(term);if(!cps.length)throw new Error('gate_empty_term');this.#lengths[id]=cps.length;let state=0;for(const cp of cps){let next=this.#nodes[state]?.next.get(cp);if(next===undefined){next=this.#nodes.length;this.#nodes[state]?.next.set(cp,next);this.#nodes.push({next:new Map(),fail:0,outputs:[]})}state=next}this.#nodes[state]?.outputs.push(id)});const queue:number[]=[];for(const child of this.#nodes[0]?.next.values()??[]){queue.push(child)};while(queue.length){const state=queue.shift()!;for(const [cp,next] of this.#nodes[state]?.next??[]){queue.push(next);let failure=this.#nodes[state]?.fail??0;while(failure&&!(this.#nodes[failure]?.next.has(cp)))failure=this.#nodes[failure]?.fail??0;this.#nodes[next]!.fail=this.#nodes[failure]?.next.get(cp)??0;this.#nodes[next]!.outputs.push(...(this.#nodes[this.#nodes[next]!.fail]?.outputs??[]))}}}
-  search(text:string,max=Number.MAX_SAFE_INTEGER,accept?:(match:AhoMatch)=>boolean):AhoMatch[]{const result:AhoMatch[]=[];let state=0,index=0;for(const cp of Array.from(text)){while(state&&!this.#nodes[state]?.next.has(cp))state=this.#nodes[state]?.fail??0;state=this.#nodes[state]?.next.get(cp)??0;for(const termId of this.#nodes[state]?.outputs??[]){const end=index+1,match:AhoMatch={termId,start:end-(this.#lengths[termId]??0),end};if(!accept||accept(match)){result.push(match);if(result.length>=max)return result}}index++}return result}
+  readonly #nodes:Node[]=[{next:new Map(),fail:0,terms:[],suffix:0}]; readonly #lengths:number[]=[];
+  #longest=0;
+  /** The length of the longest term in code points. */
+  get longest():number {return this.#longest}
+  constructor(terms:readonly string[]){
+    const nodes=this.#nodes;
+    terms.forEach((term,id)=>{
+      const cps=Array.from(term);
+      if(!cps.length)throw new Error('gate_empty_term');
+      this.#lengths[id]=cps.length;
+      if(cps.length>this.#longest)this.#longest=cps.length;
+      let state=0;
+      for(const cp of cps){
+        let next=nodes[state]!.next.get(cp);
+        if(next===undefined){next=nodes.length;nodes[state]!.next.set(cp,next);nodes.push({next:new Map(),fail:0,terms:[],suffix:0})}
+        state=next;
+      }
+      nodes[state]!.terms.push(id);
+    });
+    const queue=[...nodes[0]!.next.values()];
+    for(let head=0;head<queue.length;head++){
+      const state=queue[head]!;
+      for(const [cp,next] of nodes[state]!.next){
+        queue.push(next);
+        let failure=nodes[state]!.fail;
+        while(failure&&!nodes[failure]!.next.has(cp))failure=nodes[failure]!.fail;
+        const fail=nodes[failure]!.next.get(cp)??0;
+        nodes[next]!.fail=fail;
+        nodes[next]!.suffix=nodes[fail]!.terms.length?fail:nodes[fail]!.suffix;
+      }
+    }
+  }
+  /** Reports matches in the order of their ends, longer ones first, until `max` of them are accepted. */
+  search(text:string,max=Number.MAX_SAFE_INTEGER,accept?:(match:AhoMatch)=>boolean):AhoMatch[]{
+    const nodes=this.#nodes,result:AhoMatch[]=[];
+    let state=0,end=0;
+    for(const cp of Array.from(text)){
+      while(state&&!nodes[state]!.next.has(cp))state=nodes[state]!.fail;
+      state=nodes[state]!.next.get(cp)??0;
+      end++;
+      for(let at=state;at;at=nodes[at]!.suffix)for(const termId of nodes[at]!.terms){
+        const match:AhoMatch={termId,start:end-this.#lengths[termId]!,end};
+        if(!accept||accept(match)){result.push(match);if(result.length>=max)return result}
+      }
+    }
+    return result;
+  }
 }
