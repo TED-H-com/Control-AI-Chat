@@ -91,7 +91,11 @@ function auditCell(row:AdminRecord,key:string,value:unknown,format:ColumnFormat,
  if(format==='outcome')return <Status value={value} outcome/>;
  if(format==='auditAction')return auditActionText(value,t);
  if(format==='auditCategory')return auditCategoryText(value,t);
- if(format==='auditActor'&&(recordValue(row,'actorType')==='service'||value==='service'))return t('admin.audit.systemActor');
+ if(format==='auditActor'){
+  const actorType=recordValue(row,'actorType')??value;
+  if(actorType==='service')return t('admin.audit.systemActor');
+  if(actorType==='anonymous')return t('admin.audit.anonymousActor');
+ }
  if(key==='subject'&&typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f-]{27}$/iu.test(value))return '—';
  return format==='date'?formatAdminDate(value,locale,timeZone,includeZone):valueText(value,key,locale,t,format,timeZone);
 }
