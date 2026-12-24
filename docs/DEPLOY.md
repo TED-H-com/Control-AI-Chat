@@ -361,6 +361,14 @@ scripts/verify-install.sh https://<app-domain> <owner-email>
 
 Database migrations run at application boot. Applied migrations are checksum-verified, so edited or corrupted migration history stops startup instead of silently changing the schema.
 
+### Upgrading from 1.0.3
+
+Rebuild the image and restart the app with the commands above. Version 1.0.4 requires no
+database migration and no configuration change. A browser request that outlasts its access token
+is no longer refused while its session is still live. Program key requests in flight while an
+owner saves gateway settings now fail only when the save changed their grant; a revoked key
+answers `401 Invalid key` and withdrawn access `403 Access denied`.
+
 ### Upgrading from 1.0.2
 
 Rebuild the image and restart the app with the commands above. Version 1.0.3 requires no

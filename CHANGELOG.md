@@ -5,6 +5,71 @@ use ISO 8601.
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-24
+
+This patch adds no migration or new environment variable and changes no dependencies.
+
+### Security
+
+- Writes without a request body, such as deleting a file, a program key or a session, and warning
+  confirmations now check the session and the route's permission again inside the transaction
+  that writes, like writes with a body. A warning confirmation checks again, with its
+  administrator requirement when configured, when it spends the token and before the resumed run
+  calls the provider. A profile change checks the session and `profile:write` inside its
+  transaction.
+- Checks that need a role or a second permission, such as owner-only and compliance-only
+  actions, `admin:settings` for organization skills, the rule tester's policy permission and the
+  confirmation's administrator requirement, use the caller's current access inside the transaction
+  that writes. Project, conversation, preference and skill writes recheck the caller there too.
+- Approving held content checks release availability, the owner or compliance role and MFA
+  freshness before anything is written, including the expiry of a past-due approval.
+- An approved application whose reviewer lost access while the invitation email was being sent
+  kept an active link. The link is now withdrawn like a failed delivery, the application can be
+  approved again, and only then is the refusal returned.
+- Drafting an assistant from a URL resolves model access again after the page is fetched, and
+  reads group membership again before policy is applied to the drafted output.
+- Gateway settings are validated only after the owner check. A stored idempotent result is
+  returned only to a caller who still passes the session and permission check.
+
+### Fixed
+
+- Warning redemption checks the policy again after the run lookup. A change returns 409 without
+  spending the confirmation. A demotion during reservation prevents an administrator-only send.
+- Unrelated gateway saves during budget reservation no longer invalidate a pooled dispatch.
+  Rate-limited uploads retain `Retry-After`. A lost stream lease before output returns 429.
+- Concurrent chat submissions allocate message positions under the write lock. A failed dispatch
+  closes unclaimed multi-model plans and releases the budget reservation.
+
+- Since 1.0.3 a browser request that outlasted its access token, such as a chat run after its
+  policy check, a run resumed after a warning confirmation or a slow upload, was refused with
+  `401` although its session was still live. The token is now verified once when the request
+  arrives; later checks ask whether the session is still live and what the account may do now.
+- Since 1.0.3 a write was refused with `403` when the caller lost any role while the request was
+  being read, even a role the write does not need. The recheck now confirms the session and the
+  route's permission, and the checks above decide the rest.
+- Since 1.0.3 saving gateway settings made program key requests that were in flight fail with
+  `401 Invalid key`. A request now fails only when its grant changed: a deleted key or grant, or a
+  new holder, answers `401 Invalid key`, and a blocked grant or changed modules, models, gate or
+  upstream limits answer `403 Access denied`. The last check before a chat completion is sent to
+  the provider answers the same way instead of `403 Policy intervention required`, and a chat
+  completion that lost access and then failed for another reason answers `401` or `403` instead
+  of `502 Chat failed`.
+- Since 1.0.3 denying held content required the owner or compliance role. It again needs only the
+  `approval:decide` permission; approving still needs the role and fresh MFA.
+- Refusals from the program key `/files` route are answered in the gateway error format, and a
+  chat completion with attachments whose account lost `file:read` answers `403` instead of `401`.
+- Route trees mounted behind `requireAuth` can write again: it now provides the recheck that
+  writes run inside their transaction, and takes an optional `currentPrincipal` argument. Without
+  it, a resolver that can only answer asynchronously still refuses writes with `401`.
+- A failed sign-in is counted against the account as it is when the password check finishes. An
+  attempt that finishes after a password reset, a suspension or a lockout by another attempt no
+  longer changes the account, its `auth.login_failed` event records the reason as of then,
+  `updated_at` never moves backwards, and the counter and the event commit together.
+- Rule tester results, warning confirmations, file deletion, profile changes, session revocation
+  and new chat runs take their time inside the transaction that writes them.
+- Tests for URL drafts, program key deletion and program key uploads and chat completions run the
+  real code paths, and the application approval test checks that the emailed link cannot be used.
+
 ## [1.0.3] - 2026-12-23
 
 This patch adds no migration or new environment variable and changes no dependencies.
@@ -218,6 +283,7 @@ a governed workspace: program keys for the chat gateway, and applications with m
 - In 1.0.0 and 1.0.1, program keys could survive account reactivation or a second
   factor change. See the fix in [1.0.2].
 
+[1.0.4]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.4
 [1.0.3]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.3
 [1.0.2]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.2
 [1.0.1]: https://github.com/TED-H-com/Control-AI-Chat/releases/tag/v1.0.1
