@@ -242,6 +242,10 @@ export class GovernedChatApplication implements ChatPipelineServices {
         baseline_cost_microusd=?,savings_microusd=?,result_ciphertext=?,result_nonce=?,result_key_version=1,result_digest=?,completed_at_ms=?,version=version+1 WHERE tenant_id=? AND id=? AND status='streaming'`),
       billFailedProviderExecution:deps.database.prepare(`UPDATE provider_executions SET status='failed',provider_request_id=?,input_tokens=?,output_tokens=?,cached_input_tokens=?,provider_cost_microusd=?,customer_charge_microusd=?,
         completed_at_ms=?,version=version+1 WHERE tenant_id=? AND id=? AND status='streaming'`),
+      failUnclaimedWorkflow:deps.database.prepare(`UPDATE multi_model_workflows SET status='failed',failure_code='dispatch_refused',
+        version=version+1,updated_at_ms=? WHERE tenant_id=? AND id=? AND run_id=? AND status='planned' AND lease_owner IS NULL`),
+      failUnclaimedExecutions:deps.database.prepare(`UPDATE provider_executions SET status='failed',completed_at_ms=?,version=version+1
+        WHERE tenant_id=? AND workflow_id=? AND status='planned'`),
       failProviderExecution:deps.database.prepare("UPDATE provider_executions SET status='failed',completed_at_ms=?,version=version+1 WHERE tenant_id=? AND id=? AND status IN ('planned','streaming')"),
       claimMultiWorkflow:deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE multi_model_workflows
         SET status='running',next_execution_ordinal=1,lease_owner=?,lease_expires_at_ms=?,attempts=attempts+1,updated_at_ms=?,version=version+1
@@ -442,7 +446,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     state.reservation=grant; return {id:grant.reservationId};
   }
 
-  async dispatchStarted(tenant:TenantContext,run:ChatRun,reservation:ChatReservation):Promise<void>{const state=this.#state(tenant,run.id);if(state.reservation?.reservationId!==reservation.id)throw new Error('Reservation does not authorize this dispatch');this.#assertAttachmentsCurrent(tenant,state);const now=this.#now();this.#audit.transact(tx=>{const changed=this.#q.dispatchIdempotency.run(now,tenant.principal.tenantId,state.idempotencyId);if(changed.changes!==1)throw new Error('Idempotency claim is not dispatchable');if(state.routeDecisionId&&this.#q.dispatchRoutingDecision.run(now,tenant.principal.tenantId,state.routeDecisionId).changes!==1)throw new Error('Routing decision is not dispatchable');if(state.multiWorkflowId&&tenant.db.run(this.#q.claimMultiWorkflow,this.#multiWorkflowOwner,now+MULTI_MODEL_WORKFLOW_LEASE_MS,now,state.multiWorkflowId).changes!==1)throw new Error('Multi-model workflow is not dispatchable');this.#auditEvent(tenant,state,'chat.provider_called','success',{reservationId:reservation.id,reasoningEffort:state.reasoningEffort,routingMode:state.routingMode},tx.append);});state.run={...state.run,status:'streaming'};}
+  async dispatchStarted(tenant:TenantContext,run:ChatRun,reservation:ChatReservation):Promise<void>{const state=this.#state(tenant,run.id);if(state.reservation?.reservationId!==reservation.id)throw new Error('Reservation does not authorize this dispatch');this.#assertAttachmentsCurrent(tenant,state);const now=this.#now();this.#audit.transact(tx=>{tenant.reauthorize?.();const changed=this.#q.dispatchIdempotency.run(now,tenant.principal.tenantId,state.idempotencyId);if(changed.changes!==1)throw new Error('Idempotency claim is not dispatchable');if(state.routeDecisionId&&this.#q.dispatchRoutingDecision.run(now,tenant.principal.tenantId,state.routeDecisionId).changes!==1)throw new Error('Routing decision is not dispatchable');if(state.multiWorkflowId&&tenant.db.run(this.#q.claimMultiWorkflow,this.#multiWorkflowOwner,now+MULTI_MODEL_WORKFLOW_LEASE_MS,now,state.multiWorkflowId).changes!==1)throw new Error('Multi-model workflow is not dispatchable');this.#auditEvent(tenant,state,'chat.provider_called','success',{reservationId:reservation.id,reasoningEffort:state.reasoningEffort,routingMode:state.routingMode},tx.append);});state.run={...state.run,status:'streaming'};}
   async heartbeatReservation(tenant:TenantContext,run:ChatRun,reservation:ChatReservation):Promise<void>{
     const state=this.#state(tenant,run.id),now=this.#now();
     if(state.reservation?.reservationId!==reservation.id)throw new Error('Reservation changed while streaming');
@@ -559,7 +563,11 @@ export class GovernedChatApplication implements ChatPipelineServices {
   async fail(tenant:TenantContext,run:ChatRun,reservation:ChatReservation|null,error:ApiError['error'],replay:{partialMessageId:string|null;gateNotice?:Extract<StreamEvent,{event:'gate.notice'}>['data']}):Promise<void>{
     const state=this.#state(tenant,run.id),aborted=state.cancelled||error.message==='Run cancelled';
     if(reservation&&state.reservation){if(state.usage||state.providerRequestId)this.#settle(state,reservation,aborted?'client_aborted':'provider_error',state.usage?.inputTokens??null,state.usage?.outputTokens??null);else this.#ledger.release(reservation.id,aborted?'client disconnected before provider acceptance':'provider failed before acceptance',this.#now());}
-    const now=this.#now();state.pendingPersistence=()=>{this.#q.failMessage.run(aborted?'stopped':'failed',error.code,state.preflight?.action??null,now,tenant.principal.tenantId,state.assistant.id);if(state.routeDecisionId)this.#q.finishRoutingDecision.run(aborted?'cancelled':'failed',now,now,tenant.principal.tenantId,state.routeDecisionId);if(state.multiWorkflowId)tenant.db.run(this.#q.finishMultiWorkflow,aborted?'cancelled':'failed',1,null,aborted?'multi_model_cancelled':error.code,now,state.multiWorkflowId,this.#multiWorkflowOwner,now);};state.run={...state.run,status:aborted?'cancelled':'failed'};state.error=error;state.failurePartialMessageId=replay.partialMessageId;if(replay.gateNotice)state.failureGateNotice=replay.gateNotice;else delete state.failureGateNotice;
+    const now=this.#now();state.pendingPersistence=()=>{
+      // A refusal before dispatch leaves no lease for the recovery worker to reclaim.
+      if(state.multiWorkflowId&&this.#q.failUnclaimedWorkflow.run(now,state.tenantId,state.multiWorkflowId,run.id).changes===1)
+        this.#q.failUnclaimedExecutions.run(now,state.tenantId,state.multiWorkflowId);
+      this.#q.failMessage.run(aborted?'stopped':'failed',error.code,state.preflight?.action??null,now,tenant.principal.tenantId,state.assistant.id);if(state.routeDecisionId)this.#q.finishRoutingDecision.run(aborted?'cancelled':'failed',now,now,tenant.principal.tenantId,state.routeDecisionId);if(state.multiWorkflowId)tenant.db.run(this.#q.finishMultiWorkflow,aborted?'cancelled':'failed',1,null,aborted?'multi_model_cancelled':error.code,now,state.multiWorkflowId,this.#multiWorkflowOwner,now);};state.run={...state.run,status:aborted?'cancelled':'failed'};state.error=error;state.failurePartialMessageId=replay.partialMessageId;if(replay.gateNotice)state.failureGateNotice=replay.gateNotice;else delete state.failureGateNotice;
   }
   async audit(tenant:TenantContext,run:ChatRun,outcome:'success'|'failure'|'denied',metadata:Readonly<Record<string,unknown>>):Promise<void>{const state=this.#state(tenant,run.id);this.#auditEvent(tenant,state,outcome==='success'?'chat.message_completed':'chat.message_stopped',outcome,metadata);state.pendingPersistence?.();state.pendingPersistence=null;const now=this.#now(),response=JSON.stringify({run:state.run,assistant:state.assistant,...(state.run.status==='failed'&&state.error?{error:state.error,...(state.failurePartialMessageId!==undefined?{partialMessageId:state.failurePartialMessageId}:{}),...(state.failureGateNotice?{gateNotice:state.failureGateNotice}:{})}:{})});this.#q.finishIdempotency.run(outcome==='success'?'completed':'failed',response,now,now,tenant.principal.tenantId,state.idempotencyId);}
   async getRun(tenant:TenantContext,id:string):Promise<ChatRun|null>{const saved=tenant.db.get(this.#q.idempotencyRun,tenant.principal.userId,id);if(saved?.response_json)return(JSON.parse(saved.response_json) as {run:ChatRun}).run;const state=this.#runs.get(id);return state?.tenantId===tenant.principal.tenantId&&state.userId===tenant.principal.userId?state.run:null;}
@@ -837,6 +845,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
   }
   #persistPreflight(tenant:TenantContext,state:RunState,v:GateVerdict,authorized:string,evaluations:readonly EvaluatedPreflight[],protectedItemCount:number):string|null {
     if(state.submitted)return this.#audit.transact(tx=>{
+      tenant.reauthorize?.();
       const projected=evaluations.reduce<string|null>((approval,item)=>this.#persistDecision(tenant,state,item.verdict,item.evaluatedText,item.direction,tx.append)??approval,null);
       if(tenant.db.run(this.#q.updateProtectedItemCount,protectedItemCount,state.run.userMessageId).changes!==1)throw new Error('Submitted message protected-item count could not be finalized');
       // The first warned pass stores only a safe stand-in. Once every direction has been authorized,
@@ -852,6 +861,7 @@ export class GovernedChatApplication implements ChatPipelineServices {
     });
     const now=this.#now(),title=authorized.slice(0,80)||'New conversation';
     const approvalId=this.#audit.transact(tx=>{
+      tenant.reauthorize?.();
       if(state.newConversation){
         this.#q.insertConversation.run(state.run.conversationId,tenant.principal.tenantId,tenant.principal.userId,title,state.tone??'default',state.role??'default',state.assistantId??null,now,now);
         if(state.projectId)tenant.db.run(this.#q.linkProject,state.projectId,state.run.conversationId,tenant.principal.userId,now);
@@ -861,6 +871,8 @@ export class GovernedChatApplication implements ChatPipelineServices {
         if(currentProject!==state.projectId)throw new Error('Conversation project changed before message persistence');
       }
       if(state.projectId&&tenant.db.get(this.#q.projectLink,state.run.conversationId)?.project_id!==state.projectId)throw new Error('Conversation project changed while attaching files');
+      // Another run may have committed messages during preflight.
+      state.sequenceNo=tenant.db.get(this.#q.nextSequence,state.run.conversationId)?.n??0;
       this.#q.insertMessage.run(state.run.userMessageId,tenant.principal.tenantId,state.run.conversationId,state.parentMessageId,tenant.principal.userId,'user',v.action==='block'?'blocked':'complete',state.sequenceNo,null,null,now,state.editedFromMessageId);
       if(tenant.db.run(this.#q.updateProtectedItemCount,protectedItemCount,state.run.userMessageId).changes!==1)throw new Error('Submitted message protected-item count could not be stored');
       this.#q.insertPart.run(randomUUID(),tenant.principal.tenantId,state.run.userMessageId,authorized,now);

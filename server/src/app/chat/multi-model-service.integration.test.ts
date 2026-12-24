@@ -292,3 +292,26 @@ test('multi-model route change fences a newly scoped policy',async()=>{
 for(const changed of [true,false])test(`automatic route change ${changed?'fences different':'permits identical'} policies`,async()=>{
   const f=await policyFixture();try{if(!changed)f.database.prepare('UPDATE policy_rules SET enabled=0 WHERE tenant_id=?').run(f.tenantId);f.database.prepare('UPDATE model_catalog SET enabled=CASE WHEN id=? THEN 1 ELSE 0 END WHERE tenant_id=?').run(f.a.id,f.tenantId);const prepared=await f.prepare('auto','safe');assert.equal(prepared.assistant.modelId,f.a.id);const result=await f.preflight(prepared);assert.equal(result.action,'allow');f.database.prepare('UPDATE model_catalog SET enabled=CASE WHEN id=? THEN 1 ELSE 0 END WHERE tenant_id=?').run(f.b.id,f.tenantId);if(changed){await assert.rejects(f.app.reserveBudget(f.tenant,prepared.run),{code:'POLICY_VERSION_CHANGED'});assert.equal(f.calls.length,0);}else{const reservation=await f.app.reserveBudget(f.tenant,prepared.run);await f.app.dispatchStarted(f.tenant,prepared.run,reservation);for await(const _ of f.app.streamProvider(f.tenant,prepared.providerRequest,{preflightDecisionId:result.decisionId,reservationId:reservation.id,effectiveText:result.effectiveText},new AbortController().signal)){}assert.equal(f.calls.length,1);assert.equal(f.calls[0]?.provider,f.b.provider_key);}}finally{f.close();}
 });
+
+test('a refused dispatch closes every unclaimed multi-model plan without a provider call',async t=>{
+  const key='refused-dispatch';
+  const database=new Database(':memory:');database.pragma('foreign_keys=ON');runMigrations(database);
+  const audit=createAuditService({database,ipHmacKey:Buffer.alloc(32,11),transcriptKey:()=>Buffer.alloc(32,12),retentionPolicy:tenantId=>({tenantId,chatTranscriptDays:90,violationTranscriptDays:365,approvalPayloadDays:30,auditMetadataDays:null,captureTranscripts:false,effectiveAtMs:NOW}),now:()=>NOW});
+  const workspace=provisionTestTenant(database,{email:'owner@recovery.example',name:'Recovery',now:NOW}),tenantId=workspace.tenantId as TenantId,tenantDb=forTenant({tenantId});
+  database.prepare("UPDATE provider_config SET enabled=0,credential_ciphertext=NULL,key_version=NULL WHERE tenant_id=? AND provider_key NOT IN ('openai','anthropic','google','xai')").run(tenantId);
+  const tenant={principal:{tenantId,userId:workspace.ownerUserId,membershipId:workspace.ownerUserId,sessionId:randomUUID(),roles:['owner'],permissions:new Set(['chat:use'])},db:tenantDb,requestId:randomUUID(),now:new Date(NOW)} as TenantContext;
+  const calls:ProviderCall[]=[],providers=new Map<ProviderId,ChatProvider>(['openai','anthropic','google','xai'].map(id=>[id as ProviderId,fakeProvider(id as ProviderId,calls)]));
+  const app=new GovernedChatApplication({database,gate:allowGate([]),providers:{get(id){const provider=providers.get(id);if(!provider)throw new Error(`Unexpected provider ${id}`);return provider;}},audit,approvalPayloadKey:Buffer.alloc(32,13),multiModelResultKey:Buffer.alloc(32,14),now:()=>NOW});
+    const prepared=await app.createRun(tenant,{content:`Compare recovery choices for ${key}.`,mode:'multi_model',reasoningEffort:'high',clientRequestId:randomUUID()},'create',{key,requestHash:key.padEnd(64,'a').slice(0,64),method:'POST',path:'/chat/runs'});
+    const preflight=await app.gate(tenant,{direction:'outbound',text:prepared.outboundText,runId:prepared.run.id},new AbortController().signal),reservation=await app.reserveBudget(tenant,prepared.run);
+
+    t.after(()=>{app.stop();database.close()});
+    const refused:TenantContext={...tenant,reauthorize(){throw new Error('withdrawn')}};
+    await assert.rejects(app.dispatchStarted(refused,prepared.run,reservation));
+    await app.fail(tenant,prepared.run,reservation,{code:'FORBIDDEN',message:'Denied',requestId:tenant.requestId,retryable:false},{partialMessageId:null});
+    await app.audit(tenant,prepared.run,'failure',{});
+    assert.equal(calls.length,0);
+    assert.equal(database.prepare("SELECT count(*) FROM multi_model_workflows WHERE run_id=? AND status='failed' AND lease_owner IS NULL").pluck().get(prepared.run.id),1);
+    assert.equal(database.prepare("SELECT count(*) FROM provider_executions WHERE status='failed' AND workflow_id IN (SELECT id FROM multi_model_workflows WHERE run_id=?)").pluck().get(prepared.run.id),5);
+    assert.equal(database.prepare('SELECT status FROM budget_reservations WHERE id=?').pluck().get(reservation.id),'released');
+});

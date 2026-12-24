@@ -10,7 +10,7 @@ import { apiError,type TenantContext } from '../lib/http/index.js';
 import type { AuditService } from '../lib/audit/index.js';
 import {auditKeyRevocation,gatewayAuditContext,type GatewayKey} from '../lib/gateway-keys.js';
 import { RateLimiter } from '../lib/governance/rateLimit.js';
-import { governanceRateLimit } from '../lib/middleware/rate-limit.js';
+import { governanceRateLimit,StreamLeaseLost } from '../lib/middleware/rate-limit.js';
 import { createChatRoutes,type ChatPipelineServices } from './chat.js';
 import { mountDefinitions } from './http.js';
 import { routeDefinitions } from './catalog.js';
@@ -135,7 +135,9 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     }
     const body=await response.json().catch(()=>null) as {error?:{message?:unknown}}|null;
     const message=typeof body?.error?.message==='string'?body.error.message:'File upload refused';
-    return Response.json(error(message),{status,headers:{'Cache-Control':'no-store'}});
+    const headers=new Headers({'Cache-Control':'no-store'}),retry=response.headers.get('Retry-After');
+    if(status===429&&retry)headers.set('Retry-After',retry);
+    return Response.json(error(message),{status,headers});
   }
   const api=new Hono<{Variables:{access:NonNullable<ReturnType<typeof authenticate>>}}>();
   api.use('*',async(c,next)=>{
@@ -204,8 +206,6 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
       if(i<body.messages.length-1)gatewayHistory.push({role:message.role,content:[{type:'text',text:message.content}]});
     }
     const requestId=randomUUID();
-    // The grant terms were just confirmed unchanged, so the pool binds the policy revision current now.
-    const pool=(current(p.tenantId).get(grant.id)??grant).assignment?.(body.model,p.sessionId);
     // Losing file:read refuses attachments; it does not invalidate the key.
     const chatPrincipal=()=>{
       const actor=reauthenticate();
@@ -215,6 +215,8 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     // The last check before dispatch answers like the others: a key that no longer authenticates is
     // refused as such, and lost access as a refusal, rather than both reading as a policy block.
     const gatewayAuthorized=()=>{if(!chatPrincipal())throw new IdentityError('UNAUTHENTICATED','Invalid key');return true};
+    // Recheck the grant under the pool claim lock. Unrelated settings revisions are harmless.
+    const pool=grant.assignment?.(body.model,p.sessionId,gatewayAuthorized);
     const tenant:TenantContext={gatewayAuthorized,gatewayTools:tools,gatewayHistory,pool,gatewayGate:grant.gate??'enforce',principal:p,db:forTenant({tenantId:p.tenantId}),requestId,now:new Date()};
     const disconnect=new AbortController();
     const signal=AbortSignal.any([disconnect.signal,c.req.raw.signal,AbortSignal.timeout(120000)]);
@@ -230,6 +232,7 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
       if(response.status===429&&retry)c.header('Retry-After',retry);
       return c.json(error('Chat request refused'),response.status===429?429:response.status<500?422:502);
     }
+    let leaseLost=false;
     const reader=response.body.getReader();
     const cancelReader=()=>{void reader.cancel().catch(()=>{})};
     if(signal.aborted)cancelReader();
@@ -242,7 +245,10 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     async function consume(emit?:(data:unknown)=>void,untilOutput=false){
       // The internal chat route emits one complete SSE frame per enqueue.
       for(;;){
-        const item=await reader.read();
+        const item=await reader.read().catch(reason=>{
+          if(reason instanceof StreamLeaseLost)leaseLost=true;
+          throw reason;
+        });
         if(item.done)break;
         const frame=decoder.decode(item.value);
         const event=frame.match(/\nevent: ([^\n]+)\n/)?.[1];
@@ -275,12 +281,14 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
       catch(e){if(e instanceof IdentityError&&e.code==='FORBIDDEN')lost=403}
     }
     function failure(){
+      if(leaseLost)return error('Stream lease expired');
       withdrawn();
       if(lost)return error(lost===401?'Invalid key':'Access denied');
       if(budget)return error('Budget limit exceeded');
       return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
     }
     function refused(){
+      if(leaseLost)return c.json(failure(),429,{'Retry-After':'1'});
       const answer=failure(),status=lost??(budget||pool?.exhausted?429:denied?403:502);
       const retry=response.headers.get('Retry-After');
       if(status===429&&retry)c.header('Retry-After',retry);

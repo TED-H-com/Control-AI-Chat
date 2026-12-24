@@ -402,3 +402,10 @@ test('losing upload access before commit discards staged bytes and leaves no row
   assert.equal(f.database.prepare('SELECT COUNT(*) FROM audit_events').pluck().get(),0);
   assert.deepEqual(readdirSync(join(f.root,f.tenants[0],f.projects[0])),[]);
 });
+
+test('deletion rechecks the caller before returning a precondition error',async t=>{
+  const f=fixture();t.after(f.close);
+  const {id}=ok(await f.upload(0,TEXT,'memo.txt','text/plain'),202) as {id:string};
+  const request=f.request(0,{params:{id},headers:{'If-Match':'stale'}});
+  await assert.rejects(f.adapter.execute('files.delete',{...request,tenant:{...request.tenant!,reauthorize(){throw new Error('withdrawn')}}}),/withdrawn/);
+});

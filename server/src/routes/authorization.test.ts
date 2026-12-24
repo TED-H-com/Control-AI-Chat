@@ -598,3 +598,36 @@ test('requireAuth rechecks writes with currentPrincipal and refuses them with 40
   assert.equal((await write(mounted(currentPrincipal), 'Revoked')).status, 401);
   assert.equal(count('Revoked'), 0);
 });
+
+test('a settings save for a different grant after reservation preserves the active pool claim',async t=>{
+  const f=fixture();
+  await f.configureProvider();
+  const dispatch=t.mock.method(globalThis,'fetch',providerStream);
+  const other={id:'other',tenantId:f.tenantId,userId:f.member,models:[f.model],modules:['chat'],upstreams:['AUTHZ']};
+  await f.savePolicy([f.grant(),other]);
+  const {token}=await f.issueKey();
+  const reserve=services.chat.reserveBudget;
+  let saved=0;
+  t.mock.method(services.chat,'reserveBudget',async function(this:unknown,...args:Parameters<typeof reserve>){
+    const result=await reserve.apply(this,args);
+    saved=(await f.owner('PUT','/gateway/admin',{revision:1,grants:[f.grant(),{...other,blocked:true}],
+      upstreams:[{id:'AUTHZ',tenantId:f.tenantId,provider:'openai',quota:100,priority:1}]})).status;
+    return result;
+  });
+  const response=await f.gateway('chat/completions',token,f.chatRequest());
+  assert.equal(saved,200);
+  assert.equal(response.status,200);
+  assert.equal(dispatch.mock.callCount(),1);
+});
+
+test('program uploads preserve the retry interval on rate refusal',async t=>{
+  const f=fixture(),{token}=await f.issueKey();
+  const execute=services.execute;
+  t.mock.method(services,'execute',function(this:unknown,...args:Parameters<typeof execute>){
+    if(args[0]==='files.upload')return Promise.resolve({status:429,headers:{'Retry-After':'17'}});
+    return execute.apply(this,args);
+  });
+  const response=await f.gateway('files',token,f.uploadForm(f.project()));
+  assert.equal(response.status,429);
+  assert.equal(response.headers.get('Retry-After'),'17');
+});

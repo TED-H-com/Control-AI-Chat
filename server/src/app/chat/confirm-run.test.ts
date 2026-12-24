@@ -310,3 +310,27 @@ for(const exit of ['complete','fail','cancel','reject'])test(`confirmed run rene
   t.mock.timers.tick(120_000);
   assert.equal(renewals.length,count);
 });
+
+test('warning redemption uses the policy visible after the awaited run lookup',async t=>{
+  const h=await harness();t.after(()=>h.database.close());
+  const deps={...h.deps,policyFingerprint:(tenant:TenantContext)=>h.calls.includes('authorize')?'changed':h.deps.policyFingerprint(tenant)};
+  const result=await beginWarningConfirmation(deps,h.tenant,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[409,'policy_changed']);
+  assert.equal(h.decision().status,'awaiting_confirmation');
+});
+
+test('a demotion during reservation prevents an administrator-only confirmation from dispatching',async t=>{
+  const h=await harness();t.after(()=>h.database.close());
+  const admin={...h.tenant.principal,roles:['admin'] as const};
+  let current:TenantContext['principal']=admin;
+  const tenant:TenantContext={...h.tenant,get principal(){return current},reauthorize(){if(h.calls.includes('reserve'))current=h.tenant.principal}};
+  const deps={...h.deps,adminOnly:true};
+  assert.equal((await beginWarningConfirmation(deps,tenant,h.token)).ok,true);
+  const events=await collect(resumeConfirmedRun(deps,tenant,h.prepared,new AbortController().signal));
+  const failed=events.find(e=>e.event==='run.failed');
+  assert.ok(failed);
+  assert.equal(failed.data.error.code,'FORBIDDEN');
+  assert.equal(failed.data.error.retryable,false);
+  assert.deepEqual(h.sent,[]);
+  assert.ok(!h.calls.includes('dispatch'));
+});
