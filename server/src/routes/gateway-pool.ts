@@ -46,10 +46,13 @@ export function createPool(db:Database.Database,upstreams:Upstream[],revision=0,
   const adjust=db.prepare(`UPDATE gateway_windows SET tokens=tokens+?,cost_micros=cost_micros+?
     WHERE tenant_id=? AND upstream_id=? AND window=?`);
   const authorize=db.prepare(`SELECT 1 FROM gateway_keys k JOIN provider_config p ON p.tenant_id=k.tenant_id
-    WHERE k.id=? AND k.tenant_id=? AND p.provider_key=? AND p.enabled=1
-    AND coalesce((SELECT revision FROM gateway_settings WHERE tenant_id=k.tenant_id),0)=?`);
-  const claim=db.transaction((slot:Upstream,keyId:string,allowance:Allowance)=>{
-    if(!authorize.get(keyId,slot.tenantId,slot.provider,revision))throw new Error('Gateway access withdrawn');
+    WHERE k.id=? AND k.tenant_id=? AND p.provider_key=? AND p.enabled=1`);
+  const settingsRevision=db.prepare<[string],number>('SELECT coalesce((SELECT revision FROM gateway_settings WHERE tenant_id=?),0)').pluck();
+  const claim=db.transaction((slot:Upstream,keyId:string,allowance:Allowance,authorized?:()=>boolean)=>{
+    // A caller that can re-check its own grant does so here, under the write lock, so a settings save
+    // that leaves the grant as it was does not withdraw it. Without one, any newer revision does.
+    if(!authorize.get(keyId,slot.tenantId,slot.provider)
+      ||(authorized?!authorized():settingsRevision.get(slot.tenantId)!==revision))throw new Error('Gateway access withdrawn');
     const now=clock(),usage=readUsage(db,slot,now);
     const {reservedTotalTokens:tokens,reservedCostMicros:cost}=allowance;
     if(usage.used>=slot.quota||tokens>(slot.tokenLimit??Infinity)-usage.tokens
@@ -69,7 +72,7 @@ export function createPool(db:Database.Database,upstreams:Upstream[],revision=0,
       if(!slot||slot.tenantId!==grant.tenantId)throw new Error('Invalid gateway pool assignment');
       return slot;
     }).sort((a,b)=>a.priority-b.priority);
-    return (model:string,keyId:string)=>{
+    return (model:string,keyId:string,authorized?:()=>boolean)=>{
       let exhausted=false;
       let adjustment:((tokens:number,cost:number)=>void)|undefined;
       return {
@@ -85,7 +88,7 @@ export function createPool(db:Database.Database,upstreams:Upstream[],revision=0,
           while(candidates.length){
             const index=grant.strategy==='random'?randomInt(candidates.length):0;
             const slot=candidates.splice(index,1)[0]!;
-            const reserved=claim.immediate(slot,keyId,allowance);
+            const reserved=claim.immediate(slot,keyId,allowance,authorized);
             if(!reserved)continue;
             const {key,cost,settle}=reserved;
             pending.set(key,(pending.get(key)??0)+cost);

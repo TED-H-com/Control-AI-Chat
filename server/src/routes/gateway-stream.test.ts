@@ -1,3 +1,5 @@
+import { RateLimiter } from '../lib/governance/rateLimit.js';
+import { GovernanceError } from '../lib/governance/errors.js';
 // Streaming admission: a completion request is answered with an HTTP status until there is output to send.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -69,4 +71,20 @@ test('a consumer that cannot read the run is answered with a gateway error in bo
   assert.equal(plain.status,502);
   assert.equal(stream.status,502);
   assert.deepEqual(await stream.json(),await plain.json());
+});
+
+for(const stream of [false,true])test('a lost lease before first output returns a retry interval, stream='+stream,async t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  t.mock.method(RateLimiter.prototype,'heartbeat',()=>{throw new GovernanceError('resource_not_found','expired')});
+  let started!:()=>void,finish!:()=>void;
+  const ready=new Promise<void>(resolve=>{started=resolve});
+  const wait=new Promise<void>(resolve=>{finish=resolve});
+  const send=await completions({async *streamProvider(){started();await wait;yield {type:'text',text:'unused'}}});
+  const pending=send(stream);
+  await ready;
+  t.mock.timers.tick(10_000);
+  finish();
+  const response=await pending;
+  assert.equal(response.status,429);
+  assert.equal(response.headers.get('Retry-After'),'1');
 });

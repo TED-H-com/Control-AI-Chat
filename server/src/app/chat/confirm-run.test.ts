@@ -11,6 +11,7 @@ import type { TenantContext } from '../../lib/http/index.js';
 import type { ChatGateResult, ChatPipelineServices } from '../../routes/chat.js';
 import type { ChatRun, GateAction, Message, StreamEvent } from '../../shared/api.js';
 import type { TenantId } from '../../shared/types.js';
+import { IdentityError } from '../../lib/identity/types.js';
 import { beginWarningConfirmation, resumeConfirmedRun, type ConfirmRunDependencies, type PreparedRun, type WarnedRunPipeline } from './confirm-run.js';
 
 /**
@@ -236,6 +237,53 @@ test('administrator-only warnings reject a member before claiming a run or spend
   assert.equal((await beginWarningConfirmation(deps,admin,h.token)).ok,true);
 });
 
+test('a confirmation rechecks the caller inside its redemption transaction and spends nothing when refused',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  let checks=0;
+  const lost:TenantContext={...h.tenant,reauthorize(){checks++;assert.equal(h.database.inTransaction,true);throw new IdentityError('UNAUTHENTICATED','Authentication required')}};
+  await assert.rejects(beginWarningConfirmation(h.deps,lost,h.token),(error:unknown)=>error instanceof IdentityError&&error.code==='UNAUTHENTICATED');
+  assert.equal(checks,1);
+  assert.equal(h.decision().status,'awaiting_confirmation');
+  assert.equal((h.database.prepare("SELECT COUNT(*) n FROM audit_events WHERE action='gate.warning_confirmed'").get() as {n:number}).n,0);
+  assert.equal((await beginWarningConfirmation(h.deps,h.tenant,h.token)).ok,true,'the unspent token still works for a live caller');
+});
+
+test('administrator-only confirmation applies the role rule to the account its transaction rechecked',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  let current:TenantContext['principal']={...h.tenant.principal,roles:['admin']};
+  const demoted={...h.tenant,get principal(){return current},reauthorize(){current={...current,roles:['member']}}} as TenantContext;
+  const result=await beginWarningConfirmation({...h.deps,adminOnly:true},demoted,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[403,'role_unauthorized']);
+  assert.equal(h.calls.includes('authorize'),true);
+  assert.equal(h.decision().status,'awaiting_confirmation');
+});
+
+test('a confirmation that expires while the run is claimed is refused by the clock read inside the transaction',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  const readings:boolean[]=[];
+  const later={...h.deps,now:()=>{readings.push(h.database.inTransaction);return readings.length===1?NOW:NOW+24*60*60_000}};
+  const result=await beginWarningConfirmation(later,h.tenant,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[409,'expired']);
+  assert.deepEqual(readings,[false,true]);
+  assert.equal(h.decision().status,'awaiting_confirmation');
+});
+
+test('a resumed run rechecks the caller before it is dispatched',async t=>{
+  const h=await harness();
+  t.after(()=>h.database.close());
+  assert.equal((await beginWarningConfirmation(h.deps,h.tenant,h.token)).ok,true);
+  const lost:TenantContext={...h.tenant,reauthorize(){h.calls.push('recheck');throw new IdentityError('UNAUTHENTICATED','Authentication required')}};
+  const events=await collect(resumeConfirmedRun(h.deps,lost,h.prepared,new AbortController().signal));
+  assert.deepEqual(h.calls,['authorize','gate:outbound','reserve','recheck','fail','audit:failure']);
+  const failed=events.at(-1);
+  assert.equal(failed?.event,'run.failed');
+  assert.deepEqual(failed?.event==='run.failed'&&[failed.data.error.code,failed.data.error.retryable],['UNAUTHENTICATED',false]);
+  assert.deepEqual(h.sent,[]);
+});
+
 for(const exit of ['complete','fail','cancel','reject'])test(`confirmed run renews its lease and stops the timer on ${exit}`,async t=>{
   const h=await harness(),controller=new AbortController();
   t.after(()=>h.database.close());
@@ -261,4 +309,28 @@ for(const exit of ['complete','fail','cancel','reject'])test(`confirmed run rene
   const count=renewals.length;
   t.mock.timers.tick(120_000);
   assert.equal(renewals.length,count);
+});
+
+test('warning redemption uses the policy visible after the awaited run lookup',async t=>{
+  const h=await harness();t.after(()=>h.database.close());
+  const deps={...h.deps,policyFingerprint:(tenant:TenantContext)=>h.calls.includes('authorize')?'changed':h.deps.policyFingerprint(tenant)};
+  const result=await beginWarningConfirmation(deps,h.tenant,h.token);
+  assert.deepEqual(result.ok?null:[result.status,result.reason],[409,'policy_changed']);
+  assert.equal(h.decision().status,'awaiting_confirmation');
+});
+
+test('a demotion during reservation prevents an administrator-only confirmation from dispatching',async t=>{
+  const h=await harness();t.after(()=>h.database.close());
+  const admin={...h.tenant.principal,roles:['admin'] as const};
+  let current:TenantContext['principal']=admin;
+  const tenant:TenantContext={...h.tenant,get principal(){return current},reauthorize(){if(h.calls.includes('reserve'))current=h.tenant.principal}};
+  const deps={...h.deps,adminOnly:true};
+  assert.equal((await beginWarningConfirmation(deps,tenant,h.token)).ok,true);
+  const events=await collect(resumeConfirmedRun(deps,tenant,h.prepared,new AbortController().signal));
+  const failed=events.find(e=>e.event==='run.failed');
+  assert.ok(failed);
+  assert.equal(failed.data.error.code,'FORBIDDEN');
+  assert.equal(failed.data.error.retryable,false);
+  assert.deepEqual(h.sent,[]);
+  assert.ok(!h.calls.includes('dispatch'));
 });

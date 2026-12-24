@@ -20,8 +20,9 @@ export interface DurableMutationIdempotency<Transaction=AuditTransaction> {
   executePrepared(operation:string,request:RouteRequest,prepare:()=>Promise<(tx:Transaction,nowMs:number)=>RouteResult>):Promise<RouteResult>;
   /** Claim the key before prepare so another instance cannot start a second dispatch. A crash before completion may re-dispatch after the claim TTL. */
   executeDispatched(operation:string,request:RouteRequest,prepare:()=>Promise<(tx:Transaction,nowMs:number)=>RouteResult>):Promise<RouteResult>;
-  /** Work can race and run more than once; use only for side-effect-free calculations. */
-  executeSideEffectFree(operation:string,request:RouteRequest,work:()=>Promise<RouteResult>):Promise<RouteResult>;
+  /** Work can race and run more than once; use only for side-effect-free calculations. `authorize`
+   *  runs after the caller recheck, before a result is stored or replayed. */
+  executeSideEffectFree(operation:string,request:RouteRequest,work:()=>Promise<RouteResult>,authorize?:()=>void):Promise<RouteResult>;
 }
 
 export function createDurableMutationIdempotency<Transaction=AuditTransaction>(deps:{
@@ -82,6 +83,17 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
       ? cachedMutation(existing.response_json)
       : decryptCachedMutation(existing.response_json,responseEncryptionKey,binding);
   };
+  // A stored or shared result is returned only to a caller who still passes the recheck, read after
+  // the last await so a session or permission lost while the request was prepared is honoured.
+  const recheckedReplay=(state:ReturnType<typeof requestState>,existing:IdempotencyRow):RouteResult=>{
+    state.tenant.reauthorize?.();
+    return replay(existing,state.fingerprint,state.binding);
+  };
+  const joined=async(state:ReturnType<typeof requestState>,shared:Promise<RouteResult>):Promise<RouteResult>=>{
+    const result=await shared;
+    state.tenant.reauthorize?.();
+    return result;
+  };
   const serialized=(result:RouteResult,binding:ReplayBinding):string=>{
     const replayResult=deps.cacheResult?.(result)??result;
     const cached:CachedMutation={status:replayResult.status??null,...(replayResult.body===undefined?{}:{body:replayResult.body}),...(responseEncryptionKey===null||result.headers===undefined?{}:{headers:result.headers})};
@@ -103,12 +115,12 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
     });
   },async executePrepared(operation,request,prepare){
     const state=requestState(operation,request),existing=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
-    if(existing)return replay(existing,state.fingerprint,state.binding);
+    if(existing)return recheckedReplay(state,existing);
     const key=JSON.stringify([state.tenant.principal.tenantId,state.tenant.principal.userId,method,state.path,state.key]);
     const pending=inFlight.get(key);
     if(pending){
       if(pending.fingerprint!==state.fingerprint)throw new MutationIdempotencyError(409,'IDEMPOTENCY_CONFLICT','Idempotency-Key was already used with a different request');
-      return pending.result;
+      return joined(state,pending.result);
     }
     const result=(async()=>{
       const commit=await prepare();
@@ -129,10 +141,10 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
     const pending=inFlight.get(inflightKey);
     if(pending){
       if(pending.fingerprint!==state.fingerprint)throw new MutationIdempotencyError(409,'IDEMPOTENCY_CONFLICT','Idempotency-Key was already used with a different request');
-      return pending.result;
+      return joined(state,pending.result);
     }
     const existing=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
-    if(existing?.status==='completed')return replay(existing,state.fingerprint,state.binding);
+    if(existing?.status==='completed')return recheckedReplay(state,existing);
     const result=(async()=>{
       type Claim={kind:'replay';result:RouteResult}|{kind:'claimed'};
       let claimed:Claim;
@@ -158,7 +170,7 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
       }catch(error){
         if(!uniqueConstraint(error))throw error;
         const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
-        if(raced?.status==='completed')return replay(raced,state.fingerprint,state.binding);
+        if(raced?.status==='completed')return recheckedReplay(state,raced);
         if(raced&&raced.request_sha256!==state.fingerprint)throw new MutationIdempotencyError(409,'IDEMPOTENCY_CONFLICT','Idempotency-Key was already used with a different request');
         throw new MutationIdempotencyError(409,'CONFLICT','The original idempotent request has not completed');
       }
@@ -187,15 +199,21 @@ export function createDurableMutationIdempotency<Transaction=AuditTransaction>(d
     })();
     inFlight.set(inflightKey,{fingerprint:state.fingerprint,result});
     try{return await result}finally{inFlight.delete(inflightKey)}
-  },async executeSideEffectFree(operation,request,work){
-    const state=requestState(operation,request),at=now(),existing=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
-    if(existing)return replay(existing,state.fingerprint,state.binding);
+  },async executeSideEffectFree(operation,request,work,authorize){
+    const state=requestState(operation,request),existing=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
+    if(existing){
+      state.tenant.reauthorize?.();
+      authorize?.();
+      return replay(existing,state.fingerprint,state.binding);
+    }
     const result=await work(),status=result.status??200;
     if(status<200||status>=300)return result;
     return deps.audit.transact(()=>{
       state.tenant.reauthorize?.();
+      authorize?.();
       const raced=state.tenant.db.get(select,state.tenant.principal.userId,method,state.path,state.key);
       if(raced)return replay(raced,state.fingerprint,state.binding);
+      const at=now();
       state.tenant.db.run(insert,randomUUID(),state.tenant.principal.userId,method,state.path,state.key,state.fingerprint,serialized(result,state.binding),at,at,at);
       return result;
     });

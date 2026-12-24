@@ -4,7 +4,8 @@ import { forTenant, type TenantDb } from '../db.js';
 import { apiError } from './errors.js';
 
 export interface TenantContext {
-  /** Recheck the authenticated identity and route grants before committing a write. */
+  /** Recheck the authenticated identity and route grants before committing a write. On success
+   *  `principal` reads as the account's current roles and permissions. */
   readonly reauthorize?:()=>void;
   readonly gatewayAuthorized?:()=>boolean;
   readonly gatewayTools?:import('../../routes/gateway-tools.js').GatewayTools|undefined;
@@ -19,11 +20,27 @@ export interface TenantContext {
 export type AppVariables = { requestId:string; verifiedClientIp:string; reauthenticate:()=>RequestPrincipal|null; principal:RequestPrincipal; tenant:TenantContext };
 export type AuthResolver = (authorization:string|undefined) => Promise<RequestPrincipal|null>|RequestPrincipal|null;
 
-export function requireAuth(resolvePrincipal:AuthResolver): MiddlewareHandler<{Variables:AppVariables}> {
+/**
+ * `currentPrincipal` re-reads the principal resolved when the request arrived (null once its session
+ * has ended or its account no longer resolves), as `apiV1Authentication` does. Without it, a recheck
+ * resolves the Authorization header again. Writes recheck synchronously inside their transactions,
+ * so an asynchronous resolver needs `currentPrincipal` for its writes to be accepted.
+ */
+export function requireAuth(resolvePrincipal:AuthResolver,currentPrincipal?:(principal:RequestPrincipal)=>RequestPrincipal|null): MiddlewareHandler<{Variables:AppVariables}> {
   return async (c,next) => {
-    const principal = await resolvePrincipal(c.req.header('Authorization'));
+    const authorization = c.req.header('Authorization');
+    const principal = await resolvePrincipal(authorization);
     if (!principal) return apiError(c,401,'UNAUTHENTICATED','Authentication required');
     const requestId = c.get('requestId') || crypto.randomUUID();
+    // Writes recheck the caller synchronously inside their transactions. A resolver that can only
+    // answer asynchronously cannot do that, so without `currentPrincipal` its recheck refuses
+    // rather than reusing this answer.
+    if (currentPrincipal) c.set('reauthenticate',()=>currentPrincipal(principal));
+    else c.set('reauthenticate',()=>{
+      const current = resolvePrincipal(authorization);
+      if (current instanceof Promise) { current.catch(()=>undefined); return null; }
+      return current;
+    });
     c.set('principal',principal);
     c.set('tenant',{principal,db:forTenant({tenantId:principal.tenantId}),requestId,now:new Date()});
     await next();

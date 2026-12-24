@@ -21,9 +21,21 @@ export interface GatewayAuth {
   sessionActive:(tenantId:TenantId,userId:string,sessionId:string,at:number)=>boolean;
 }
 
+// Everything in a compiled grant that decides what its key may do: the holder, the modules, models
+// and gate, the blocked flag, and the upstream slots with their quotas and limits. Logging is not.
+function grantTerms(grant:Grant,upstreams:readonly Upstream[]):string{
+  const sorted=(values:readonly string[]|undefined)=>values===undefined?null:[...values].sort();
+  const slots=[...(grant.upstreams??[])].sort().map(id=>{
+    const slot=upstreams.find(s=>s.id===id);
+    return slot?[slot.id,slot.tenantId,slot.provider,slot.quota,slot.priority,slot.period??null,slot.tokenLimit??null,slot.costLimitMicros??null]:[id];
+  });
+  return JSON.stringify([grant.id,grant.tenantId,grant.userId,sorted(grant.models),sorted(grant.modules),grant.gate??'enforce',
+    grant.blocked===true,grant.strategy??'priority',slots]);
+}
+
 function compile(db:Database.Database,config:GatewayConfig,revision=0){
   const createAssignment=createPool(db,config.upstreams??[],revision);
-  const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>}>();
+  const grants=new Map<string,Grant & {assignment:ReturnType<typeof createAssignment>;terms:string}>();
   if(!Array.isArray(config.grants))throw new Error('Invalid gateway grants');
   for(const grant of config.grants){
     if((grant.modules!==undefined&&(!Array.isArray(grant.modules)||grant.modules.some(m=>m!=='chat'&&m!=='models'&&m!=='files'&&m!=='tools')))
@@ -33,7 +45,7 @@ function compile(db:Database.Database,config:GatewayConfig,revision=0){
       ||typeof grant.id!=='string'||!/^[\w.-]{1,64}$/.test(grant.id)||grants.has(grant.id)
       ||!grant.tenantId||!grant.userId||!Array.isArray(grant.models)||!grant.models.length
       ||grant.models.some(m=>typeof m!=='string'||!m.trim()))throw new Error('Invalid gateway grant');
-    grants.set(grant.id,{...grant,assignment:createAssignment(grant)});
+    grants.set(grant.id,{...grant,assignment:createAssignment(grant),terms:grantTerms(grant,config.upstreams??[])});
   }
   return grants;
 }
@@ -107,10 +119,14 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
     const owner=principal(userId,tenantId,sessionId);
     return owner&&canManage(owner)?null:'forbidden';
   }
-  const save=(actor:RequestPrincipal,requestId:string,revision:number,policy:Policy)=>audit.transact(tx=>{
-    const {tenantId,userId}=actor,at=Date.now();
+  // The policy is validated only after the owner check, so a caller without access cannot use the
+  // validation answer to learn which users or models exist.
+  const save=(actor:RequestPrincipal,requestId:string,body:Snapshot)=>audit.transact(tx=>{
+    const {tenantId,userId}=actor,at=Date.now(),revision=body.revision;
     const refusal=checkOwner(actor,at);
     if(refusal)return refusal;
+    let policy:Policy;
+    try{policy=validate(tenantId,body)}catch{return 'invalid'}
     if((settings.get(tenantId)?.revision??0)!==revision)return 'conflict';
     db.prepare(`INSERT INTO gateway_settings(tenant_id,revision,policy,author,updated_at) VALUES (?,1,?,?,?)
       ON CONFLICT(tenant_id) DO UPDATE SET revision=revision+1,policy=excluded.policy,author=excluded.author,updated_at=excluded.updated_at`)
@@ -145,14 +161,11 @@ export function mountAdmin(app:Hono<RouteEnv>,db:Database.Database,config:Gatewa
   app.put(path,async c=>{
     const actor=c.get('principal'),{tenantId}=actor;
     const body=await c.req.json<Snapshot>().catch(()=>null);
-    let policy:Policy;
-    try{
-      if(!body||!Number.isSafeInteger(body.revision))throw new Error();
-      policy=validate(tenantId,body);
-    }catch{return c.json({error:{message:'Invalid gateway policy'}},400)}
-    const result=save(actor,c.get('requestId')??randomUUID(),body.revision,policy);
+    if(!body||typeof body!=='object'||!Number.isSafeInteger(body.revision))return c.json({error:{message:'Invalid gateway policy'}},400);
+    const result=save(actor,c.get('requestId')??randomUUID(),body);
     if(result==='unauthenticated')return apiError(c,401,'UNAUTHENTICATED','Authentication required');
     if(result==='forbidden')return c.json({error:{message:'Owner delegation required'}},403);
+    if(result==='invalid')return c.json({error:{message:'Invalid gateway policy'}},400);
     if(result==='conflict')return c.json({error:{message:'Reload current policy'}},409);
     return c.json(snapshot(tenantId));
   });

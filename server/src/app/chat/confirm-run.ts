@@ -1,3 +1,4 @@
+import { IdentityError } from '../../lib/identity/types.js';
 import type Database from 'better-sqlite3';
 import type { AuditService } from '../../lib/audit/index.js';
 import { redeemWarningConfirmation, verifyWarningToken, type WarningConfirmation, type WarningRejection } from '../../lib/gate/warning-confirmation.js';
@@ -5,6 +6,10 @@ import { errorEnvelope, type TenantContext } from '../../lib/http/index.js';
 import { startReservationHeartbeat,streamAuthorized,type ChatPipelineServices,type ChatReservation } from './pipeline.js';
 import type { ChatRun, ErrorCode, Message, StreamEvent } from '../../shared/api.js';
 import {governedPipelineError} from './pipeline-error.js';
+
+function allowed(deps:ConfirmRunDependencies,{permissions,roles}:TenantContext['principal']){
+  return permissions.has('chat:use')&&roles.length>0&&(!deps.adminOnly||roles.some(role=>role==='owner'||role==='admin'));
+}
 
 /**
  * Resumes a run that the pre-flight gate stopped at `await_user_confirmation`. The warning dialog's
@@ -57,20 +62,23 @@ const REFUSALS:Readonly<Record<ConfirmationRefusal,{status:400|403|404|409;code:
  * can no longer act on does not leave a spent token and an audit trail that reads like a send.
  */
 export async function beginWarningConfirmation(deps:ConfirmRunDependencies,tenant:TenantContext,token:string):Promise<ConfirmationOutcome> {
-  const {permissions,roles}=tenant.principal;
-  if(!permissions.has('chat:use')||!roles.length||(deps.adminOnly&&!roles.some(role=>role==='owner'||role==='admin'))){
-    return {ok:false,...REFUSALS.role_unauthorized,reason:'role_unauthorized'};
-  }
-  const now=(deps.now??Date.now)(),fingerprint=deps.policyFingerprint(tenant);
-  const verified=verifyWarningToken(token,{secret:deps.warningSecret,userId:tenant.principal.userId,policyFingerprint:fingerprint,nowMs:now});
+  const clock=deps.now??Date.now;
+  if(!allowed(deps,tenant.principal))return {ok:false,...REFUSALS.role_unauthorized,reason:'role_unauthorized'};
+  const fingerprint=deps.policyFingerprint(tenant);
+  const verified=verifyWarningToken(token,{secret:deps.warningSecret,userId:tenant.principal.userId,policyFingerprint:fingerprint,nowMs:clock()});
   if (!verified.ok) return {ok:false,...REFUSALS[verified.reason],reason:verified.reason};
   const prepared=await deps.chat.authorizeWarnedRun(tenant,verified.claims.evaluationId,
     {token,policyFingerprint:verified.claims.policyFingerprint});
   if (!prepared) return {ok:false,...REFUSALS.run_expired,reason:'run_expired'};
   // The claim and the audit record commit together: an override nobody can search for later is the
   // one event a compliance officer needs, so failing to write it must also undo the confirmation.
+  // Spending the token authorizes a send, so the caller and the role rule are checked again against
+  // the account as it is once the write lock is held, and expiry is judged by the clock read then.
   const redeemed=deps.audit.transact(tx=>{
-    const result=redeemWarningConfirmation(deps.database,{db:tenant.db,userId:tenant.principal.userId},{token,secret:deps.warningSecret,policyFingerprint:fingerprint,nowMs:now});
+    tenant.reauthorize?.();
+    if(!allowed(deps,tenant.principal))return {ok:false as const,reason:'role_unauthorized' as const};
+    const now=clock();
+    const result=redeemWarningConfirmation(deps.database,{db:tenant.db,userId:tenant.principal.userId},{token,secret:deps.warningSecret,policyFingerprint:deps.policyFingerprint(tenant),nowMs:now});
     if (result.ok) tx.append({tenantId:tenant.principal.tenantId,action:'gate.warning_confirmed',
       actor:{type:'user',id:tenant.principal.userId,sessionId:tenant.principal.sessionId,ip:null,userAgent:null,authMethod:null},
       target:{type:'message',id:result.confirmation.messageId},outcome:'success',
@@ -121,6 +129,9 @@ export async function* resumeConfirmedRun(deps:ConfirmRunDependencies,tenant:Ten
     if(pre.action==='redact'||pre.action==='mask')yield {event:'gate.notice',data:{runId,direction:pre.direction??'outbound',action:pre.action,decisionId:pre.decisionId,protectedItemCount:pre.protectedItemCount,message:pre.message}};
     reservation=await services.reserveBudget(tenant,prepared.run);
     stopHeartbeat=startReservationHeartbeat(services,tenant,prepared.run,reservation,signal,()=>controller.abort());
+    // The gate pass and the reservation can wait; the caller is checked again before the provider is called.
+    tenant.reauthorize?.();
+    if(!allowed(deps,tenant.principal))throw new IdentityError('FORBIDDEN',REFUSALS.role_unauthorized.message);
     await services.dispatchStarted(tenant,prepared.run,reservation);
     yield {event:'run.status',data:{runId,status:'streaming'}};
     yield {event:'message.created',data:{runId,message:prepared.assistant}};

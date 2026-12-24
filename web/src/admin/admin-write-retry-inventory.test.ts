@@ -367,7 +367,7 @@ test('the migrated rule tester POST has encrypted durable replay and a stable ca
     {operation:'gate.test',permission:'policy:write',idempotency:true});
   const admin=readFileSync(new URL('../../../server/src/app/admin/index.ts',import.meta.url),'utf8');
   assert.match(admin,/responseEncryptionKey:deps\.invitationResponseEncryptionKey,namespace:'admin-rule-test'/u);
-  assert.match(admin,/ruleTestIdempotency\.executeSideEffectFree\(operation,request,\(\)=>testRule\(request,b\(request\),permit\)\)/u);
+  assert.match(admin,/ruleTestIdempotency\.executeSideEffectFree\(operation,request,\(\)=>testRule\(request,b\(request\),permit\),\s*\(\)=>permit\(request,'policy\.update'\)\)/u);
   const helper=readFileSync(new URL('../../../server/src/app/idempotency/mutation.ts',import.meta.url),'utf8');
   assert.match(helper,/executeSideEffectFree[\s\S]*?const result=await work\(\)[\s\S]*?const raced=[\s\S]*?if\(raced\)return replay[\s\S]*?state\.tenant\.db\.run\(insert/u);
   const editor=readFileSync(new URL('./PolicyEditor.tsx',import.meta.url),'utf8');

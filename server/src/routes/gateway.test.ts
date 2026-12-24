@@ -579,6 +579,7 @@ test('a key revoked during preflight cannot dispatch on the default provider',as
   const reply=await app.request('/api/gateway/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+token},
     body:JSON.stringify({model:'m',messages:[{role:'user',content:'test'}]})});
   assert.equal(dispatched,false);
-  assert.equal(reply.status,403);
+  assert.equal(reply.status,401);
+  assert.deepEqual(await reply.json(),{error:{message:'Invalid key',type:'gateway_error'}});
   assert.doesNotMatch(await (await app.request('/api/v1/gateway/admin')).text(),/unexpected-server-value/);
 });

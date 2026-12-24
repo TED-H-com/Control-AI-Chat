@@ -189,9 +189,24 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     // returned an empty result. Resolve the tenant from the slug so an attempt against an address
     // that does not exist still lands in the targeted tenant's chain instead of vanishing.
     const tenantId=found?.tenant_id??(slug?db.prepare<[string],{id:string}>('SELECT id FROM tenants WHERE slug=?').get(slug)?.id:undefined);
-    if(found&&found.tenant_status==='active'&&found.status==='active'&&!locked)db.prepare(`UPDATE users SET failed_login_count=failed_login_count+1,
-      locked_until=CASE WHEN failed_login_count+1>=${MAX_LOGIN_FAILURES} THEN ? ELSE locked_until END,updated_at=? WHERE tenant_id=? AND id=?`).run(at+LOGIN_LOCK_MS,at,found.tenant_id,found.id);
-    if(tenantId)await httpAudit(request,tenantId as TenantId,'auth.login_failed',found?.id??null,found?.id??null,{email,reason:!found?'unknown_user':found.tenant_status!=='active'?'inactive_tenant':found.status!=='active'?'inactive_user':locked?'locked':'bad_password'});
+    const failure=(account:LoginRow|undefined,accountLocked:boolean)=>!account?'unknown_user':account.tenant_status!=='active'?'inactive_tenant':account.status!=='active'?'inactive_user':accountLocked?'locked':'bad_password';
+    // The password check above is slow, so the account may have changed meanwhile. A wrong password
+    // is recorded under the write lock against the account as it is now, with a fresh clock: the
+    // reason is read again, and the failure is counted only while the account is still active,
+    // unlocked and has the password that was checked. The counter never moves `updated_at`
+    // backwards and commits with the audit event, so neither is kept without the other.
+    db.transaction(()=>{
+     let reason=failure(found,locked),account=found;
+     if(found&&reason==='bad_password'){
+      const now=clock(),current=loginById.get(found.tenant_id as TenantId,found.id);
+      reason=failure(current,current?.locked_until!==null&&current?.locked_until!==undefined&&current.locked_until>now);account=current;
+      if(reason==='bad_password'&&current?.password_hash===found.password_hash)
+       db.prepare(`UPDATE users SET failed_login_count=failed_login_count+1,
+         locked_until=CASE WHEN failed_login_count+1>=${MAX_LOGIN_FAILURES} THEN ? ELSE locked_until END,updated_at=MAX(updated_at,?)
+         WHERE tenant_id=? AND id=? AND status='active' AND deleted_at IS NULL AND password_hash=?`).run(now+LOGIN_LOCK_MS,now,found.tenant_id,found.id,found.password_hash);
+     }
+     if(tenantId)httpAudit(request,tenantId as TenantId,'auth.login_failed',account?.id??null,account?.id??null,{email,reason});
+    }).immediate();
     throw new IdentityError('INVALID_CREDENTIALS','Invalid email or password');
    }
    return db.transaction(():RouteResult=>{
@@ -247,9 +262,11 @@ export function createIdentityService(options:IdentityServiceOptions):{execute(o
     preferences:{density:row.density,colorMode:row.color_mode,locale:row.locale},mfa:{enabled:row.totp_enabled_at!==null},sessionId:t.principal.sessionId,
    }};
   }
-  if(operation==='identity.updateMe'){const t=tenant(request),name=normalizeBounded(text(input.displayName,'displayName'),'NFC').slice(0,200);forTenant({tenantId:t.principal.tenantId}).run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET display_name=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,name,at,t.principal.userId);return{body:{id:t.principal.userId,displayName:name}};}
+  // The name is saved after the caller and the route permission are rechecked under the write lock.
+  if(operation==='identity.updateMe'){const t=tenant(request),name=normalizeBounded(text(input.displayName,'displayName'),'NFC').slice(0,200);return db.transaction(()=>{t.reauthorize?.();forTenant({tenantId:t.principal.tenantId}).run(db.prepare('WITH tenant_scope(id) AS (VALUES (?)) UPDATE users SET display_name=?,updated_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=?') as Database.Statement<[TenantId,...unknown[]]>,name,clock(),t.principal.userId);return{body:{id:t.principal.userId,displayName:name}};}).immediate();}
   if(operation==='identity.sessions'){const t=tenant(request),rows=forTenant({tenantId:t.principal.tenantId}).all(db.prepare<[TenantId,string],SessionListRow>('SELECT id,auth_method,created_at,last_seen_at,expires_at,revoked_at,user_agent FROM sessions WHERE tenant_id=? AND user_id=? ORDER BY created_at DESC'),t.principal.userId);return{body:{items:rows.map(r=>({...r,current:r.id===t.principal.sessionId}))}};}
-  if(operation==='identity.revokeSession'){const t=tenant(request),id=text(request.params.id,'id');const owned=forTenant({tenantId:t.principal.tenantId}).get(db.prepare<[TenantId,string,string],{id:string}>('SELECT id FROM sessions WHERE tenant_id=? AND id=? AND user_id=?'),id,t.principal.userId);if(!owned)throw new IdentityError('NOT_FOUND','Session not found');revokeSession(db,t.principal.tenantId,id,'user_revoked');await httpAudit(request,t.principal.tenantId,'auth.session_revoked',t.principal.userId,id,{});return{status:204};}
+  // The revocation and its audit record commit together, after the caller is rechecked under the write lock.
+  if(operation==='identity.revokeSession'){const t=tenant(request),id=text(request.params.id,'id');return db.transaction(()=>{t.reauthorize?.();const at=clock();const owned=forTenant({tenantId:t.principal.tenantId}).get(db.prepare<[TenantId,string,string],{id:string}>('SELECT id FROM sessions WHERE tenant_id=? AND id=? AND user_id=?'),id,t.principal.userId);if(!owned)throw new IdentityError('NOT_FOUND','Session not found');revokeSession(db,t.principal.tenantId,id,'user_revoked',at);httpAudit(request,t.principal.tenantId,'auth.session_revoked',t.principal.userId,id,{});return{status:204};}).immediate();}
   if(operation==='identity.revokeOthers'){
    const {principal:p,db:scope}=tenant(request);
    return db.transaction(()=>{

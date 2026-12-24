@@ -47,17 +47,22 @@ function generatedFields(text:string):DraftResult{
   return{name:String(value.name??'').slice(0,200),description:String(value.description??'').slice(0,2000),systemPrompt:String(value.systemPrompt??'').slice(0,20_000)};
 }
 
-export async function draftAssistantFromUrl(deps:DraftDependencies,input:DraftInput):Promise<DraftResult>{
+function allowedModel(deps:DraftDependencies,input:DraftInput):ModelRow{
   let allowed=false;
   try{allowed=resolveEffectiveModels(deps.db,{tenantId:input.subject.tenantId,userId:input.subject.userId}).models.some(model=>model.id===input.modelCatalogId);}catch{/* Present all governance denials as the stable model error. */}
   if(!allowed)throw new DraftError('MODEL_NOT_ALLOWED');
   const model=deps.db.prepare<[string,string],ModelRow>('SELECT provider_key,model_key FROM model_catalog WHERE tenant_id=? AND id=?').get(input.subject.tenantId,input.modelCatalogId);
   if(!model)throw new DraftError('MODEL_NOT_ALLOWED');
-  const groupIds=deps.db.prepare<[string,string],{group_id:string}>('SELECT group_id FROM group_members WHERE tenant_id=? AND user_id=? ORDER BY group_id').all(input.subject.tenantId,input.subject.userId).map(row=>row.group_id);
-  const subject={...input.subject,groupIds};
+  return model;
+}
+
+export async function draftAssistantFromUrl(deps:DraftDependencies,input:DraftInput):Promise<DraftResult>{
+  allowedModel(deps,input);
   const page=await deps.fetchText(input.url);if(!page.text.trim())throw new DraftError('EMPTY_SOURCE');
 
   input.reauthorize?.();
+  // Model grants can change while the page is fetched, so access is resolved again before the call.
+  const model=allowedModel(deps,input);
   const resolved=deps.tenantProviders.resolve(input.subject.tenantId,model.provider_key)??{provider:deps.providers.get(model.provider_key),credentialSource:'platform' as const};
   const signal=new AbortController().signal;
   const request:ChatRequest={context:{requestId:input.requestId,streamId:input.requestId,tenantId:input.subject.tenantId,userId:input.subject.userId,groupIds:[],conversationId:'',sourceMessageId:'',locale:'en'},provider:model.provider_key,protocol:protocol(model.provider_key),model:model.model_key,messages:[{role:'system',content:[{type:'text',text:GENERATOR_INSTRUCTION}]},{role:'user',content:[{type:'text',text:`<source>\n${page.text}\n</source>`}]}],tools:[],toolChoice:'none',reasoningEffort:'none',maxOutputTokens:800,stop:[],metadata:{purpose:'assistant_draft'},signal};
@@ -68,6 +73,9 @@ export async function draftAssistantFromUrl(deps:DraftDependencies,input:DraftIn
   const acc=await accumulate(resolved.provider.stream(request),request),draft=generatedFields(acc.text);
   input.reauthorize?.();
   if(!draft.systemPrompt.trim())throw new DraftError('EMPTY_GENERATION');
+  // Group membership decides which rules apply to the output, so it is read once the output exists.
+  const groupIds=deps.db.prepare<[string,string],{group_id:string}>('SELECT group_id FROM group_members WHERE tenant_id=? AND user_id=? ORDER BY group_id').all(input.subject.tenantId,input.subject.userId).map(row=>row.group_id);
+  const subject={...input.subject,groupIds};
 
   const rows=deps.db.prepare<[string,string,string,string,string],PolicyRow>(`SELECT r.id,r.updated_at revision,p.name,CASE d.kind WHEN 'classification' THEN 'classification_tag' WHEN 'injection' THEN 'prompt_injection' WHEN 'semantic' THEN 'semantic_policy' WHEN 'institution' THEN 'institution_name' WHEN 'regex' THEN 'keyword' ELSE d.kind END detector_kind,r.action,CASE r.direction WHEN 'inbound' THEN 'postflight' ELSE 'preflight' END pass_mask,r.priority,CASE r.scope_type WHEN 'tenant' THEN 'org' ELSE r.scope_type END scope_type,COALESCE(r.scope_id,r.tenant_id) scope_id,r.config_json,'closed' failure_mode FROM policy_rules r JOIN policies p ON p.tenant_id=r.tenant_id AND p.id=r.policy_id AND p.enabled=1 AND p.deleted_at IS NULL JOIN detector_definitions d ON d.id=r.detector_id AND d.enabled=1 AND (d.tenant_id=r.tenant_id OR d.tenant_id IS NULL) WHERE r.tenant_id=? AND r.enabled=1 AND (r.scope_type='tenant' OR (r.scope_type='user' AND r.scope_id=?) OR (r.scope_type='group' AND r.scope_id IN (SELECT value FROM json_each(?))) OR (r.scope_type='model' AND r.scope_id=?)) AND r.direction=? ORDER BY r.priority DESC,r.id`).all(subject.tenantId,subject.userId,JSON.stringify(subject.groupIds),input.modelCatalogId,'outbound');
   const at=deps.now(),rules=rows.map((row,index):ResolvedRule=>({id:row.id,revision:row.revision,name:row.name,detectorKind:row.detector_kind,action:row.action,passMask:row.pass_mask,priority:row.priority,scopeType:row.scope_type,scopeId:row.scope_id,config:JSON.parse(row.config_json) as Record<string,unknown>,failureMode:row.failure_mode,sourceOrder:index}));

@@ -377,7 +377,8 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
   const userDeleteIdempotency=createDurableMutationIdempotency({database:deps.database,audit:deps.audit,hmacKey:deps.idempotencyHmacKey,namespace:'admin-user-mutation',method:'DELETE',now});
   return {async execute(operation,request){
     try {
-      if(operation==='gate.test')return await ruleTestIdempotency.executeSideEffectFree(operation,request,()=>testRule(request,b(request),permit));
+      if(operation==='gate.test')return await ruleTestIdempotency.executeSideEffectFree(operation,request,()=>testRule(request,b(request),permit),
+        ()=>permit(request,'policy.update'));
       // Reporting reads nothing it can change, so it stays outside the audit transaction the write
       // operations below share. Reading the console is not itself an audited event; opening a
       // transcript is, and that lives in the audit adapter.
@@ -472,17 +473,24 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
             url:mail.url,expiresAt:mail.expires,timeZone:'UTC'}));
           sent=now()<mail.expires;
         }catch{sent=false}
+        // The decision committed and the email was attempted, so this cleanup always commits. A reviewer
+        // who lost access while it was sent cannot activate the link: that counts as a failed delivery,
+        // the link is superseded and the application can be retried, and only then is the refusal returned.
+        let refusal:AdminError|null=null;
         const delivered=deps.database.transaction(()=>{
           const at=now();
-          currentAdmin(request,at,'admin:users','member.invite');
+          let active=sent;
+          try{currentAdmin(request,at,'admin:users','member.invite')}
+          catch(error){if(!(error instanceof AdminError))throw error;refusal=error;active=false}
           const updated=tenant.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE community_registrations
             SET delivery_until=?,sent_at=? WHERE tenant_id=(SELECT id FROM tenant_scope) AND id=? AND activation_digest=?`),
-            sent?mail.expires:0,sent?at:null,id,mail.digest);
-          if(sent&&updated.changes===1)return true;
+            active?mail.expires:0,active?at:null,id,mail.digest);
+          if(active&&updated.changes===1)return true;
           deps.database.prepare('UPDATE credential_links SET superseded_at=? WHERE tenant_id=? AND token_sha256=? AND consumed_at IS NULL')
             .run(at,tenant.tenantId,mail.digest);
           return false;
         }).immediate();
+        if(refusal)throw refusal;
         if(!delivered)throw new AdminError(503,'Invitation delivery failed. Retry from the review list.','SERVICE_UNAVAILABLE');
         return result;
       }
@@ -568,6 +576,7 @@ export function createAdminAdapter(deps:AdminAdapterDependencies):{execute(opera
         return{status:201,body:{fileId,mimeType:mime,sha256,width:dimensions.width,height:dimensions.height,url:'/api/v1/deployment/icon'}};
       }
       return deps.audit.transact(tx=>{
+      request.tenant?.reauthorize?.();
       const audit=(request:RouteRequest,action:Parameters<AuditService['append']>[0]['action'],target:TargetType,id:string|null,metadata:JsonObject={}) => tx.append({tenantId:request.tenant!.principal.tenantId,action,actor:{type:'user',id:request.tenant!.principal.userId,sessionId:request.tenant!.principal.sessionId,ip:null,userAgent:null,authMethod:null},target:{type:target,id},outcome:'success',context:{requestId:request.requestId,traceId:null,source:'http',occurredAtMs:now()},metadata});
       const tenant=db(request),input=b(request),at=now();
       if(operation==='admin.settings.get'){permit(request,'tenant.read');return {body:{...one(tenant.get(deps.statements.getSettings)),accepted_upload_mime_types:Object.values(MIME)}}}

@@ -604,8 +604,17 @@ function decide(deps:AuditAdapterDependencies,request:RouteRequest,expiry:Expiry
   const reviewer=sessionPrincipal(deps.database,t.principal,nowMs);
   if(!reviewer)return error(request,401,'UNAUTHENTICATED','Authentication required');
   if(!reviewer.permissions.has('approval:decide'))return error(request,403,'FORBIDDEN','Insufficient permission');
-  if(!reviewer.roles.some(role=>role==='owner'||role==='compliance'))
-    return error(request,403,'FORBIDDEN',decision==='approve'?'Only an owner or compliance reviewer may release approved content':'Insufficient permission');
+  // Denying needs approval:decide. Releasing content also needs an owner or compliance reviewer with
+  // fresh MFA, and every release precondition is checked before anything, even an expiry, is written.
+  if(decision==='approve'){
+    if(!deps.approvalReleaseAvailable||!deps.approvalReleaseQueue)return error(request,503,'SERVICE_UNAVAILABLE','Approval release is not available; the request remains pending');
+    if(!reviewer.roles.some(role=>role==='owner'||role==='compliance'))return error(request,403,'FORBIDDEN','Only an owner or compliance reviewer may release approved content');
+    const session=t.db.get(deps.database.prepare(`WITH tenant_scope(id,now_ms) AS (VALUES (?,?)) SELECT s.auth_method,s.created_at,s.mfa_verified_at_ms,u.totp_enabled_at
+      FROM sessions s JOIN users u ON u.tenant_id=s.tenant_id AND u.id=s.user_id
+      WHERE s.tenant_id=(SELECT id FROM tenant_scope) AND s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>(SELECT now_ms FROM tenant_scope)`) as Database.Statement<[TenantId,...unknown[]],{auth_method:string;created_at:number;mfa_verified_at_ms:number|null;totp_enabled_at:number|null}>,nowMs,t.principal.sessionId,t.principal.userId);
+    const mfaFresh=session?.totp_enabled_at!==null&&session?.auth_method==='mfa'&&session.mfa_verified_at_ms!==null&&session.mfa_verified_at_ms>=nowMs-15*60_000;
+    if(!mfaFresh)return error(request,403,'MFA_REQUIRED','Enable MFA, then sign in again to release approved content');
+  }
   const expirable=t.db.get(expiry.byId,id,nowMs);if(expirable)expireApprovalCandidates(deps,request,expiry,nowMs,[expirable],tx);
   const row=t.db.get(deps.database.prepare<[TenantId,string],DecisionRow>(`SELECT a.id,a.violation_id,a.gate_decision_id,a.requesting_user_id,a.status,a.version,a.expires_at_ms,
     v.version violation_version,v.status violation_status,v.group_id,v.conversation_id,v.message_id,v.detector
@@ -614,12 +623,6 @@ function decide(deps:AuditAdapterDependencies,request:RouteRequest,expiry:Expiry
   if(!row)return error(request,404,'NOT_FOUND','Approval not found');
   if(row.status==='expired')return error(request,409,'APPROVAL_EXPIRED','Approval expired; refresh the queue');
   if(decision==='approve'){
-    if(!deps.approvalReleaseAvailable||!deps.approvalReleaseQueue)return error(request,503,'SERVICE_UNAVAILABLE','Approval release is not available; the request remains pending');
-    const session=t.db.get(deps.database.prepare(`WITH tenant_scope(id,now_ms) AS (VALUES (?,?)) SELECT s.auth_method,s.created_at,s.mfa_verified_at_ms,u.totp_enabled_at
-      FROM sessions s JOIN users u ON u.tenant_id=s.tenant_id AND u.id=s.user_id
-      WHERE s.tenant_id=(SELECT id FROM tenant_scope) AND s.id=? AND s.user_id=? AND s.revoked_at IS NULL AND s.expires_at>(SELECT now_ms FROM tenant_scope)`) as Database.Statement<[TenantId,...unknown[]],{auth_method:string;created_at:number;mfa_verified_at_ms:number|null;totp_enabled_at:number|null}>,nowMs,t.principal.sessionId,t.principal.userId);
-    const mfaFresh=session?.totp_enabled_at!==null&&session?.auth_method==='mfa'&&session.mfa_verified_at_ms!==null&&session.mfa_verified_at_ms>=nowMs-15*60_000;
-    if(!mfaFresh)return error(request,403,'MFA_REQUIRED','Enable MFA, then sign in again to release approved content');
     const releaseRunId=randomUUID(),releaseUserMessageId=randomUUID(),releaseMessageId=randomUUID();
     const violation=t.db.run(deps.database.prepare(`WITH tenant_scope(id) AS (VALUES (?)) UPDATE policy_violations
         SET updated_at_ms=updated_at_ms

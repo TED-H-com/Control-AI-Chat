@@ -4,6 +4,8 @@ import {GovernanceError} from '../governance/errors.js';
 import type {RateLimitPolicy,StreamLease} from '../governance/types.js';
 import type {AppVariables} from '../http/index.js';
 
+export class StreamLeaseLost extends Error {}
+
 export interface GovernanceRateLimiter {
   effectivePolicy(tenantId:string,userId:string,groupIds:readonly string[]):RateLimitPolicy;
   consumeRequest(tenantId:string,userId:string,policy:RateLimitPolicy,now:number):{allowed:boolean;remainingWholeTokens:number;retryAfterMs:number;limit:number};
@@ -69,7 +71,8 @@ function leaseResponse(response:Response,lease:StreamLease,limiter:GovernanceRat
       heartbeat=setInterval(()=>{
         try{limiter.heartbeat(lease.id,Date.now())}
         catch(error){
-          controller.error(error);
+          controller.error(error instanceof GovernanceError&&error.code==='resource_not_found'
+            ?new StreamLeaseLost('Stream lease expired'):error);
           void reader.cancel(error).catch(()=>console.warn('Expired stream cancellation failed'));
           release();
         }

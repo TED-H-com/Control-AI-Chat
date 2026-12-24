@@ -9,6 +9,7 @@ import { DefaultGateEngine, deterministicDetectors } from '../../lib/gate/index.
 import type { ChatProvider, StreamEvent } from '../../lib/providers/types.js';
 import type { GateVerdict } from '../../lib/gate/types.js';
 import { DraftError, draftAssistantFromUrl } from './draft-from-url.js';
+import { IdentityError } from '../../lib/identity/types.js';
 
 const NOW=1_800_000_000_000;
 function provider(output:string):ChatProvider{return{id:'openai',protocols:['openai_responses'],configured:true,supports:()=>true,health:()=>({configured:true,circuit:'closed',recentFailureRate:0}),async *stream(request){yield{type:'start',requestId:request.context.requestId,model:request.model,createdAt:NOW};yield{type:'text_delta',index:0,delta:output};yield{type:'finish',reason:'stop'} as StreamEvent;}};}
@@ -36,5 +37,57 @@ test('real gate redacts a group-scoped term from the drafted system prompt',asyn
   f.db.prepare("INSERT INTO detector_definitions(id,tenant_id,key,kind,config_json,config_sha256,created_at,updated_at) VALUES(?,?,?,'keyword','{}',?,?,?)").run(detectorId,tenantId,`draft-${detectorId}`,'a'.repeat(64),NOW,NOW);
   f.db.prepare("INSERT INTO policy_rules(id,tenant_id,policy_id,detector_id,scope_type,scope_id,direction,action,severity,config_json,enabled,priority,created_at,updated_at) VALUES(?,?,?,?,'group',?,'outbound','mask','high',?,1,1000,?,?)").run(randomUUID(),tenantId,policyId,detectorId,groupId,JSON.stringify({terms:['Project Halcyon'],regexes:[],wholeWord:true,maxMatches:20,maskReplacement:'[REDACTED]'}),NOW,NOW);
   f.deps.gate=new DefaultGateEngine({detectors:deterministicDetectors()});
+  try{assert.equal((await draftAssistantFromUrl(f.deps,f.input)).systemPrompt,'Protect [REDACTED] details');}finally{f.db.close();}
+});
+
+// Counts provider and gate calls so a refusal can be shown to stop the draft before either runs.
+function counted(f:ReturnType<typeof fixture>,during?:{stream?:()=>void}){
+  const calls={stream:0,gate:0},base=f.deps.tenantProviders.resolve(),gate=f.deps.gate;
+  const provider:ChatProvider={...base.provider,stream:(...args:Parameters<ChatProvider['stream']>)=>{calls.stream++;during?.stream?.();return base.provider.stream(...args);}};
+  f.deps.tenantProviders={resolve:()=>({...base,provider})};
+  f.deps.gate={evaluate:context=>{calls.gate++;return gate.evaluate(context);}};
+  return calls;
+}
+const lost=()=>new IdentityError('UNAUTHENTICATED','Authentication required');
+
+test('a caller who loses access while the page is fetched is refused before the provider is called',async()=>{
+  const f=fixture('{"name":"Helper","description":"","systemPrompt":"Draft"}',text=>({disposition:'allow_provider_call',text}));
+  try{
+    const calls=counted(f);let revoked=false;
+    const fetchText=f.deps.fetchText;f.deps.fetchText=async()=>{revoked=true;return fetchText();};
+    await assert.rejects(draftAssistantFromUrl(f.deps,{...f.input,reauthorize(){if(revoked)throw lost();}}),IdentityError);
+    assert.deepEqual(calls,{stream:0,gate:0});
+  }finally{f.db.close();}
+});
+
+test('a caller who loses access while the model answers is refused before the output is evaluated',async()=>{
+  const f=fixture('{"name":"Helper","description":"","systemPrompt":"Draft"}',text=>({disposition:'allow_provider_call',text}));
+  try{
+    let revoked=false;const calls=counted(f,{stream(){revoked=true;}});
+    await assert.rejects(draftAssistantFromUrl(f.deps,{...f.input,reauthorize(){if(revoked)throw lost();}}),IdentityError);
+    assert.deepEqual(calls,{stream:1,gate:0});
+  }finally{f.db.close();}
+});
+
+test('model access withdrawn while the page is fetched stops the draft before the provider is called',async()=>{
+  const f=fixture('{"name":"Helper","description":"","systemPrompt":"Draft"}',text=>({disposition:'allow_provider_call',text}));
+  try{
+    const calls=counted(f);
+    const fetchText=f.deps.fetchText;
+    f.deps.fetchText=async()=>{f.db.prepare('UPDATE group_model_access SET enabled=0 WHERE model_catalog_id=?').run(f.input.modelCatalogId);return fetchText();};
+    await assert.rejects(draftAssistantFromUrl(f.deps,f.input),error=>error instanceof DraftError&&error.code==='MODEL_NOT_ALLOWED');
+    assert.deepEqual(calls,{stream:0,gate:0});
+  }finally{f.db.close();}
+});
+
+test('a group joined while the model answers applies its rules to the drafted output',async()=>{
+  const f=fixture('{"name":"Helper","description":"Useful","systemPrompt":"Protect Project Halcyon details"}',text=>({disposition:'allow_provider_call',text}));
+  const tenantId=f.input.subject.tenantId,userId=f.input.subject.userId,groupId=randomUUID(),policyId=randomUUID(),detectorId=randomUUID();
+  f.db.prepare("INSERT INTO groups(id,tenant_id,name,created_at,updated_at) VALUES(?,?,'Controlled drafts',?,?)").run(groupId,tenantId,NOW,NOW);
+  f.db.prepare("INSERT INTO policies(id,tenant_id,name,created_at,updated_at) VALUES(?,?,'Draft policy',?,?)").run(policyId,tenantId,NOW,NOW);
+  f.db.prepare("INSERT INTO detector_definitions(id,tenant_id,key,kind,config_json,config_sha256,created_at,updated_at) VALUES(?,?,?,'keyword','{}',?,?,?)").run(detectorId,tenantId,`draft-${detectorId}`,'a'.repeat(64),NOW,NOW);
+  f.db.prepare("INSERT INTO policy_rules(id,tenant_id,policy_id,detector_id,scope_type,scope_id,direction,action,severity,config_json,enabled,priority,created_at,updated_at) VALUES(?,?,?,?,'group',?,'outbound','mask','high',?,1,1000,?,?)").run(randomUUID(),tenantId,policyId,detectorId,groupId,JSON.stringify({terms:['Project Halcyon'],regexes:[],wholeWord:true,maxMatches:20,maskReplacement:'[REDACTED]'}),NOW,NOW);
+  f.deps.gate=new DefaultGateEngine({detectors:deterministicDetectors()});
+  counted(f,{stream(){f.db.prepare("INSERT INTO group_members(tenant_id,group_id,user_id,source,created_at) VALUES(?,?,?,'manual',?)").run(tenantId,groupId,userId,NOW);}});
   try{assert.equal((await draftAssistantFromUrl(f.deps,f.input)).systemPrompt,'Protect [REDACTED] details');}finally{f.db.close();}
 });

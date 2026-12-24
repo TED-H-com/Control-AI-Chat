@@ -264,7 +264,12 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
       if(blobs.stage)row=await blobs.stage(storageKey,bytes,commit);
       else{
         await blobs.put(storageKey,bytes);
-        row=commit(()=>{});
+        try{row=commit(()=>{})}
+        catch(failure){
+          const existing=tenant.get(statements.bySha,projectId,sha256);
+          if(!existing||existing.deleted_at!==null||existing.content_purged_at!==null)await blobs.remove(storageKey);
+          throw failure;
+        }
       }
       // Extraction is settled, but file-direction policy is evaluated only when the file is attached to
       // a message. 202 therefore means accepted into the governed file lifecycle, not provider-cleared.
@@ -307,22 +312,23 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
     if(!initial)return error(request,404,'RESOURCE_NOT_FOUND','File not found');
     if(initial.deleted_at!==null)return {status:204};
     return withBlobLock(initial.storage_key,async()=>{
-      const row=lookup(request.tenant!.db,request);
-      if(!row)return error(request,404,'RESOURCE_NOT_FOUND','File not found');
-      // A repeated DELETE is the same request arriving twice, not a new one: 204 with no second audit
-      // event, because a retry after a dropped response is not a second deletion.
-      if(row.deleted_at!==null)return {status:204};
-      const supplied=request.headers.get('If-Match')?.trim()??'';
-      if(supplied!=='*'&&supplied.replace(/^W\//,'').replaceAll('"','')!==String(row.created_at))
-        return error(request,412,'PRECONDITION_FAILED','The file was modified by another request');
-      const at=now();
-      deps.audit.transact(tx=>{
+      const result=deps.audit.transact((tx):RouteResult|string=>{
+        const at=now();
+        request.tenant!.reauthorize?.();
+        const row=lookup(request.tenant!.db,request);
+        if(!row)return error(request,404,'RESOURCE_NOT_FOUND','File not found');
+        // A repeated DELETE is the same request arriving twice, not a new one: 204 with no second audit
+        // event, because a retry after a dropped response is not a second deletion.
+        if(row.deleted_at!==null)return {status:204};
+        const supplied=request.headers.get('If-Match')?.trim()??'';
+        if(supplied!=='*'&&supplied.replace(/^W\//,'').replaceAll('"','')!==String(row.created_at))
+          return error(request,412,'PRECONDITION_FAILED','The file was modified by another request');
         request.tenant!.db.run(statements.softDelete,at,row.id);
         record(tx,request,'chat.file_deleted','success',row.id,row.project_id,{fileName:row.original_name,byteSize:row.byte_size});
+        return row.storage_key;
       });
-      // After the commit. Unlinking first would destroy the bytes behind a row that a rolled-back audit
-      // write leaves alive.
-      await blobs.remove(row.storage_key);
+      if(typeof result!=='string')return result;
+      await blobs.remove(result);
       return {status:204};
     });
   }

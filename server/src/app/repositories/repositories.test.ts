@@ -16,6 +16,7 @@ import { ProjectRepository } from './projects.js';
 import { SkillRepository } from './skills.js';
 import { UserPreferenceRepository } from './preferences.js';
 import { createAuditService } from '../../lib/audit/index.js';
+import { IdentityError } from '../../lib/identity/types.js';
 
 function fixture(){const database=new Database(':memory:');database.pragma('foreign_keys=ON');runMigrations(database);const tenantId=crypto.randomUUID() as TenantId,userId=crypto.randomUUID(),now=1_700_000_000_000;database.prepare('INSERT INTO tenants(id,slug,name,status,created_at,updated_at) VALUES(?,?,?,\'active\',?,?)').run(tenantId,'repo-test','Repo Test',now,now);database.prepare(`INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,?)`).run(userId,tenantId,'user@example.test','User','hash',now,now);const tenantDb=forTenant({tenantId});const principal:RequestPrincipal={tenantId,userId,membershipId:crypto.randomUUID(),roles:['member'],permissions:new Set(['project:read','project:write','skill:read','skill:write']),sessionId:crypto.randomUUID()};const context:TenantContext={principal,db:tenantDb,requestId:'test-request',now:new Date(now)};const audit=createAuditService({database,ipHmacKey:Buffer.alloc(32,1),transcriptKey:()=>Buffer.alloc(32,2),retentionPolicy:id=>({tenantId:id,chatTranscriptDays:90,violationTranscriptDays:365,approvalPayloadDays:30,auditMetadataDays:null,captureTranscripts:true,effectiveAtMs:now})});return{database,context,audit}}
 
@@ -288,5 +289,48 @@ test('nobody can render an unpublished organization skill',()=>{
     database.prepare('UPDATE skills SET enabled=0 WHERE tenant_id=? AND id=?').run(context.principal.tenantId,skill.id);
     for(const caller of [context,admin])assert.throws(()=>skills.render(caller,skill.id,{}),skillNotFound);
     assert.equal(database.prepare('SELECT count(*) FROM skill_invocations').pluck().get(),0);
+  }finally{database.close()}
+});
+
+test('repository writes run the caller recheck inside their transaction and write nothing when it refuses',()=>{
+  const {database,context,audit}=fixture(),projects=new ProjectRepository(database,audit),conversations=new ConversationRepository(database,audit),skills=new SkillRepository(database,audit),preferences=new UserPreferenceRepository(database);
+  try{
+    const project=projects.create(context,{name:'Kept'}),conversation=conversations.create(context,{title:'Kept'}),deleted=conversations.create(context,{title:'Deleted'});
+    conversations.delete(context,deleted.id);
+    const skill=skills.create(context,{scope:'personal',name:'Kept',template:'Hello'});
+    let checks=0;
+    const refused:TenantContext={...context,reauthorize(){checks++;assert.equal(database.inTransaction,true);throw new IdentityError('UNAUTHENTICATED','Authentication required')}};
+    const state=()=>({projects:database.prepare('SELECT id,name,deleted_at FROM projects ORDER BY id').all(),conversations:database.prepare('SELECT id,title,status FROM conversations ORDER BY id').all(),
+      skills:database.prepare('SELECT id,name,deleted_at FROM skills ORDER BY id').all(),invocations:database.prepare('SELECT count(*) FROM skill_invocations').pluck().get(),
+      users:database.prepare('SELECT density,updated_at FROM users').all(),preferences:database.prepare('SELECT count(*) FROM user_chat_preferences').pluck().get(),audit:events(database).length});
+    const before=state();
+    const writes:Array<()=>unknown>=[
+      ()=>projects.create(refused,{name:'New'}),()=>projects.update(refused,project.id,{name:'Renamed'}),()=>projects.delete(refused,project.id),
+      ()=>conversations.create(refused,{title:'New'}),()=>conversations.update(refused,conversation.id,{title:'Renamed'}),()=>conversations.delete(refused,conversation.id),()=>conversations.restore(refused,deleted.id),
+      ()=>skills.create(refused,{scope:'personal',name:'New',template:'Hello'}),()=>skills.update(refused,skill.id,{name:'Renamed'}),()=>skills.delete(refused,skill.id),()=>skills.render(refused,skill.id,{}),
+      ()=>preferences.update(refused,{density:'compact'}),
+    ];
+    for(const write of writes)assert.throws(write,(error:unknown)=>error instanceof IdentityError&&error.code==='UNAUTHENTICATED');
+    assert.equal(checks,writes.length);
+    assert.deepEqual(state(),before);
+  }finally{database.close()}
+});
+
+test('organization skill changes need admin:settings on the principal the write transaction rechecked',()=>{
+  const {database,context,audit}=fixture(),skills=new SkillRepository(database,audit);
+  const settings={...context.principal,permissions:new Set([...context.principal.permissions,'admin:settings' as const])};
+  // Mirrors the route recheck: the caller held admin:settings when the request was prepared and the
+  // transaction's recheck reads the account without it.
+  const demoted=()=>{let current:RequestPrincipal=settings;return {...context,get principal(){return current},reauthorize(){current=context.principal}} as TenantContext};
+  const admin:TenantContext={...context,principal:settings,reauthorize(){}};
+  try{
+    const skill=skills.create(admin,{scope:'organization',name:'Shared',template:'Hello'});
+    const before={skills:database.prepare('SELECT id,name,enabled,version,deleted_at FROM skills ORDER BY id').all(),audit:events(database).length};
+    assert.throws(()=>skills.create(demoted(),{scope:'organization',name:'Another',template:'Hello'}),skillNotFound);
+    assert.throws(()=>skills.update(demoted(),skill.id,{published:false}),skillNotFound);
+    assert.throws(()=>skills.delete(demoted(),skill.id),skillNotFound);
+    assert.deepEqual({skills:database.prepare('SELECT id,name,enabled,version,deleted_at FROM skills ORDER BY id').all(),audit:events(database).length},before);
+    assert.equal(skills.create(demoted(),{scope:'personal',name:'Mine',template:'Hello'}).scope,'personal');
+    assert.equal(skills.update(admin,skill.id,{published:false}).published,false);
   }finally{database.close()}
 });
