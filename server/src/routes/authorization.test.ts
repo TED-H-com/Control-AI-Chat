@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import test, { type TestContext } from 'node:test';
 import { Hono } from 'hono';
 import { config } from '../config.js';
-import { audit, principal, resolvePrincipal, services, sessionActive } from '../integration-services.js';
+import { audit, currentPrincipal, principal, resolvePrincipal, services, sessionActive } from '../integration-services.js';
 import { db, forTenant } from '../lib/db.js';
 import { handleRequestError, requireAuth, type AppVariables } from '../lib/http/index.js';
 import { createSession, revokeSession } from '../lib/identity/sessions.js';
@@ -42,6 +43,7 @@ function fixture() {
   app.use('/api/*', requestSizeLimit());
   app.use('/api/v1/*', apiV1Authentication({
     resolvePrincipal(cookie) { resolutions++; hooks.resolve?.(); return resolvePrincipal(cookie); },
+    currentPrincipal(resolved) { resolutions++; hooks.resolve?.(); return currentPrincipal(resolved); },
     tenantDatabase: id => forTenant({ tenantId: id }),
   }));
   app.use('/api/v1/gateway/*', async (_c, next) => { hooks.authenticated?.(); await next(); });
@@ -333,6 +335,41 @@ for (const [change, status, message] of [['revoked', 401, 'Invalid key'], ['with
   });
 }
 
+for (const [change, status, message] of [['loses its account access', 401, 'Invalid key'], ['loses file:read', 403, 'Access denied']] as const) for (const stream of [false, true]) {
+  test(`a ${stream ? 'streamed' : 'buffered'} chat completion whose holder ${change} as its budget is reserved answers ${status}, not 502`, async t => {
+    const f = fixture();
+    await f.configureProvider();
+    const dispatch = t.mock.method(globalThis, 'fetch', providerStream);
+    const { token } = await f.issueKey();
+    let fileIds: string[] | undefined;
+    if (change === 'loses file:read') {
+      const uploaded = await f.gateway('files', token, f.uploadForm(f.project()));
+      assert.equal(uploaded.status, 202);
+      fileIds = [(await uploaded.json() as { id: string }).id];
+    }
+    const reserve = services.chat.reserveBudget;
+    let withdrawn = false;
+    // Access is withdrawn after the run is created and its prompt checked, and the reservation then
+    // fails for a reason of its own: no model is left for the holder, or the attachment changed.
+    t.mock.method(services.chat, 'reserveBudget', function (this: unknown, ...args: Parameters<typeof reserve>) {
+      withdrawn = true;
+      if (fileIds) {
+        f.withoutPermission('file.read');
+        db.prepare("UPDATE project_files SET original_name='renamed.txt' WHERE tenant_id=? AND id=?").run(f.tenantId, fileIds[0]);
+      } else {
+        db.prepare('DELETE FROM user_roles WHERE tenant_id=? AND user_id=?').run(f.tenantId, f.userId);
+        db.prepare('DELETE FROM group_members WHERE tenant_id=? AND user_id=?').run(f.tenantId, f.userId);
+      }
+      return reserve.apply(this, args);
+    });
+    const response = await f.gateway('chat/completions', token, f.chatRequest({ ...(fileIds ? { fileIds } : {}), ...(stream ? { stream: true } : {}) }));
+    assert.ok(withdrawn);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error: { message, type: 'gateway_error' } });
+    assert.equal(dispatch.mock.callCount(), 0);
+  });
+}
+
 // Browser lookups: authentication, the recheck after the body is read, then the write transaction's recheck.
 test('a promotion before the write transaction rechecks lets the write finish', async () => {
   const f = fixture();
@@ -388,6 +425,32 @@ test('a write without a body rechecks the session inside its write transaction',
   }
 });
 
+test('a profile update rechecks the session and the profile permission inside its write transaction', async () => {
+  for (const [change, status] of [['revoke', 401], ['remove', 403], [null, 200]] as const) {
+    const f = fixture();
+    let calls = 0;
+    f.hooks.resolve = () => { if (++calls === 3) { if (change === 'revoke') f.revoke(); else if (change === 'remove') f.withoutPermission('profile.write'); } };
+    const response = await f.send('PATCH', '/identity/me', { displayName: 'Renamed' }, () => {});
+    assert.equal(calls, 3, String(change));
+    assert.equal(response.status, status, String(change));
+    assert.equal(db.prepare('SELECT display_name FROM users WHERE tenant_id=? AND id=?').pluck().get(f.tenantId, f.userId) === 'Renamed', change === null);
+  }
+});
+
+test('revoking another session rechecks the session and the session permission inside its write transaction', async () => {
+  for (const [change, status] of [['revoke', 401], ['remove', 403], [null, 204]] as const) {
+    const f = fixture();
+    const other = createSession(db, { tenantId: f.tenantId, userId: f.userId, role: 'owner', sessionId: randomUUID(), authMethods: ['password'],
+      authMethod: 'password', mfa: true, sessionVersion: 1, jwtSecret: config.jwtSecret });
+    let calls = 0;
+    f.hooks.resolve = () => { if (++calls === 3) { if (change === 'revoke') f.revoke(); else if (change === 'remove') f.withoutPermission('session.manage'); } };
+    const response = await f.app.request('/api/v1/identity/sessions/' + other.id, { method: 'DELETE', headers: { ...f.headers, 'Idempotency-Key': randomUUID() } });
+    assert.equal(calls, 3, String(change));
+    assert.equal(response.status, status, String(change));
+    assert.equal(db.prepare('SELECT revoked_at IS NULL FROM sessions WHERE tenant_id=? AND id=?').pluck().get(f.tenantId, other.id), change ? 1 : 0);
+  }
+});
+
 test('a warning confirmation rechecks the session before it is processed', async () => {
   const f = fixture();
   let calls = 0;
@@ -421,4 +484,117 @@ test('routes mounted behind requireAuth recheck writes through the same resolver
   during = () => {}; current = caller;
   assert.equal(await write(() => current && { ...current, permissions: new Set() }), 403);
   assert.equal(await write(async () => current), 401, 'a resolver that can only answer asynchronously cannot vouch for a write');
+});
+
+// The access token lives ten minutes and the session thirty days.
+const pastAccessToken = 11 * 60_000, pastSession = 31 * 24 * 60 * 60_000;
+function advanceClock(t: TestContext, by: number) {
+  const real = Date.now.bind(Date);
+  t.mock.method(Date, 'now', () => real() + by);
+}
+const chatRun = (f: Fixture, content = 'Hello') => ({ modelId: f.model, mode: 'single', content, clientRequestId: randomUUID() });
+
+test('the server rechecks browser requests against the session row, as this fixture does', () => {
+  const server = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
+  assert.match(server, /apiV1Authentication\(\{[^}]*\bcurrentPrincipal\b[^}]*\}\)/);
+});
+
+test('a write whose access token expires after the request arrived completes while the session is live', async t => {
+  const f = fixture();
+  const response = await f.send('POST', '/projects', { name: 'Planning' }, () => advanceClock(t, pastAccessToken));
+  assert.equal(response.status, 201);
+  const project = await response.json() as { id: string };
+  assert.equal(db.prepare('SELECT owner_user_id FROM projects WHERE tenant_id=? AND id=?').pluck().get(f.tenantId, project.id), f.userId);
+});
+
+test('a browser chat run whose access token expires after the request arrived streams to completion', async t => {
+  const f = fixture();
+  await f.configureProvider();
+  t.mock.method(globalThis, 'fetch', providerStream);
+  const response = await f.send('POST', '/chat/runs', chatRun(f), () => advanceClock(t, pastAccessToken));
+  assert.equal(response.status, 200);
+  const events = await response.text();
+  assert.match(events, /event: run\.completed/);
+  assert.doesNotMatch(events, /event: run\.failed/);
+});
+
+test('a confirmed run resumed after the access token expired streams to completion while the session is live', async t => {
+  const f = fixture();
+  await f.configureProvider();
+  t.mock.method(globalThis, 'fetch', providerStream);
+  const policyId = randomUUID(), detectorId = randomUUID(), now = Date.now();
+  db.prepare("INSERT INTO policies(id,tenant_id,name,created_at,updated_at) VALUES(?,?,'Warnings',?,?)").run(policyId, f.tenantId, now, now);
+  db.prepare("INSERT INTO detector_definitions(id,tenant_id,key,kind,config_json,config_sha256,created_at,updated_at) VALUES(?,?,?,'keyword','{}',?,?,?)")
+    .run(detectorId, f.tenantId, 'warn-' + detectorId, 'c'.repeat(64), now, now);
+  db.prepare(`INSERT INTO policy_rules(id,tenant_id,policy_id,detector_id,scope_type,scope_id,direction,action,severity,config_json,enabled,priority,created_at,updated_at)
+    VALUES(?,?,?,?,'tenant',NULL,'outbound','warn','high',?,1,900,?,?)`).run(randomUUID(), f.tenantId, policyId, detectorId, JSON.stringify({ terms: ['company confidential'] }), now, now);
+  // A warning waits ten minutes for its confirmation, so this session's access token lives five.
+  const session = createSession(db, { tenantId: f.tenantId, userId: f.userId, role: 'owner', sessionId: randomUUID(), authMethods: ['password'],
+    authMethod: 'password', mfa: true, sessionVersion: 1, jwtSecret: config.jwtSecret, ttlSeconds: 300 });
+  const cookie = { Cookie: '__Host-session=' + session.accessToken };
+  const warned = await f.send('POST', '/chat/runs', chatRun(f, 'Review the company confidential plan'), () => {}, cookie);
+  assert.equal(warned.status, 200);
+  const token = /"confirmationToken":"([^"]+)"/.exec(await warned.text())?.[1];
+  assert.ok(token);
+  let calls = 0;
+  // The first lookup authenticates the confirmation; every recheck after it runs once the token has expired.
+  f.hooks.resolve = () => { if (++calls === 2) advanceClock(t, 6 * 60_000); };
+  const confirmed = await f.app.request('/api/v1/gate/confirmations/' + token, { method: 'POST', headers: { ...f.headers, ...cookie, 'Idempotency-Key': randomUUID() } });
+  assert.equal(confirmed.status, 200);
+  const events = await confirmed.text();
+  assert.ok(calls > 2);
+  assert.match(events, /event: run\.completed/);
+  assert.doesNotMatch(events, /event: run\.failed/);
+});
+
+for (const [route, path, input] of [
+  ['write', '/projects', (_f: Fixture) => ({ name: 'Planning ' + randomUUID() })],
+  ['chat run', '/chat/runs', chatRun],
+] as const) {
+  for (const [ending, by] of [['revoked', pastAccessToken], ['expired', pastSession]] as const) {
+    test(`a ${route} after the access token expired is refused once its session has been ${ending}`, async t => {
+      const f = fixture();
+      if (route === 'chat run') { await f.configureProvider(); t.mock.method(globalThis, 'fetch', providerStream); }
+      const before = f.snapshot();
+      const response = await f.send('POST', path, input(f), () => { advanceClock(t, by); if (ending === 'revoked') f.revoke(); });
+      assert.equal(response.status, 401);
+      assert.equal((await response.json() as { error: { code: string } }).error.code, 'UNAUTHENTICATED');
+      assert.deepEqual(f.snapshot(), before);
+      assert.equal(db.prepare('SELECT COUNT(*) FROM projects WHERE tenant_id=?').pluck().get(f.tenantId), 0);
+    });
+  }
+}
+
+test('a session revoked inside the write transaction is refused after the access token expired', async t => {
+  const f = fixture();
+  let calls = 0;
+  f.hooks.resolve = () => { if (++calls === 3) f.revoke(); };
+  const response = await f.send('POST', '/projects', { name: 'Planning' }, () => advanceClock(t, pastAccessToken));
+  assert.equal(calls, 3);
+  assert.equal(response.status, 401);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM projects WHERE tenant_id=?').pluck().get(f.tenantId), 0);
+});
+
+test('requireAuth rechecks writes with currentPrincipal and refuses them with 401 when it can only resolve asynchronously', async () => {
+  const f = fixture();
+  const mounted = (current?: (resolved: RequestPrincipal) => RequestPrincipal | null) => {
+    const app = new Hono<RouteEnv>();
+    app.use('*', async (c, next) => { c.set('requestId', randomUUID()); await next(); });
+    app.use('*', requireAuth(async () => principal(f.userId, f.tenantId, f.session.id), current));
+    app.route('/', createV1Routes(services));
+    return app;
+  };
+  const write = (app: Hono<RouteEnv>, name: string) => app.request('/projects', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() }, body: JSON.stringify({ name }) });
+  const count = (name: string) => db.prepare('SELECT COUNT(*) FROM projects WHERE tenant_id=? AND name=?').pluck().get(f.tenantId, name);
+  const refused = await write(mounted(), 'Refused');
+  assert.equal(refused.status, 401);
+  assert.equal((await refused.json() as { error: { code: string } }).error.code, 'UNAUTHENTICATED');
+  assert.equal(count('Refused'), 0);
+  const accepted = await write(mounted(currentPrincipal), 'Accepted');
+  assert.equal(accepted.status, 201);
+  assert.equal(count('Accepted'), 1);
+  f.revoke();
+  assert.equal((await write(mounted(currentPrincipal), 'Revoked')).status, 401);
+  assert.equal(count('Revoked'), 0);
 });

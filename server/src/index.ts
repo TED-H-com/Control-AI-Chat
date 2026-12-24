@@ -9,7 +9,7 @@ import type { AppVariables } from './lib/http/index.js';
 import { handleRequestError } from './lib/http/errors.js';
 import { forTenant } from './lib/db.js';
 import { createV1Routes } from './routes/index.js';
-import { approvalReleaseWorker, audit, auditExportDirectory, deploymentBlobs, principal, resolvePrincipal, retentionPolicy, services, sessionActive } from './integration-services.js';
+import { approvalReleaseWorker, audit, auditExportDirectory, currentPrincipal, deploymentBlobs, principal, resolvePrincipal, retentionPolicy, services, sessionActive } from './integration-services.js';
 import { securityHeaders, requestSizeLimit, apiV1Authentication, apiV1CsrfProtection, governanceRateLimit, publicLoginRateLimit, DEFAULT_UPLOAD_LIMIT } from './lib/middleware/index.js';
 import { staticSurfaces } from './lib/static/index.js';
 import { RateLimiter } from './lib/governance/rateLimit.js';
@@ -53,7 +53,7 @@ app.get('/api/health',(c) => {
 });
 
 // MOUNT: authentication and identity routes
-app.use('/api/v1/*',apiV1Authentication({resolvePrincipal,tenantDatabase:tenantId=>forTenant({tenantId})}));
+app.use('/api/v1/*',apiV1Authentication({resolvePrincipal,currentPrincipal,tenantDatabase:tenantId=>forTenant({tenantId})}));
 app.use('/api/v1/*',governanceRateLimit(new RateLimiter(db),audit));
 const allowedOrigins=new Set([config.appOrigin.toLowerCase(),...(config.nodeEnv==='production'?[]:['http://localhost:5173','http://localhost:5174'])]);
 app.use('/api/v1/*',apiV1CsrfProtection({allowedOrigins}));

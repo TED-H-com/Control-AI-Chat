@@ -404,7 +404,7 @@ test('invalid MFA codes retain the password-failure budget across renewed ticket
  db.close();
 });
 
-test('a failed password is counted against the account as it is when the check finishes',async()=>{
+test('a failed password is counted and recorded against the account as it is when the check finishes',async()=>{
  const db=fixture(),tenant='11111111-1111-4111-8111-111111111111' as TenantId,user='22222222-2222-4222-8222-222222222222',password='correct horse battery staple',at=1_800_000_000_000;let now=at,failAction:string|null=null;
  seedTenant(db,tenant,'acme',at);
  const oldHash=await hashPassword(password),newHash=await hashPassword('a different password');
@@ -426,6 +426,17 @@ test('a failed password is counted against the account as it is when the check f
  reset();await attempt(()=>{now=at+200;db.prepare("UPDATE users SET status='suspended',updated_at=? WHERE tenant_id=? AND id=?").run(at+100,tenant,user);});
  assert.deepEqual(row(),{password_hash:oldHash,status:'suspended',failed_login_count:0,locked_until:null,updated_at:at+100},'a suspension during the check is left untouched');
 
+ reset();await attempt(()=>{now=at+200;db.prepare("UPDATE tenants SET status='suspended' WHERE id=?").run(tenant);});
+ db.prepare("UPDATE tenants SET status='active' WHERE id=?").run(tenant);
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:0,locked_until:null,updated_at:at},'a workspace suspension during the check is left untouched');
+
+ reset();await attempt(()=>{now=at+200;db.prepare('UPDATE users SET failed_login_count=5,locked_until=?,updated_at=? WHERE tenant_id=? AND id=?').run(at+100+15*60_000,at+100,tenant,user);});
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:5,locked_until:at+100+15*60_000,updated_at:at+100},'a lock taken by another attempt during the check is not extended');
+
+ reset();await attempt(()=>{now=at+200;db.prepare('UPDATE users SET deleted_at=? WHERE tenant_id=? AND id=?').run(at+100,tenant,user);});
+ db.prepare('UPDATE users SET deleted_at=NULL WHERE tenant_id=? AND id=?').run(tenant,user);
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:0,locked_until:null,updated_at:at},'a deletion during the check is left untouched');
+
  reset();await attempt(()=>{now=at+200;db.prepare("UPDATE users SET display_name='B',updated_at=? WHERE tenant_id=? AND id=?").run(at+100,tenant,user);});
  assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:1,locked_until:null,updated_at:at+200},'the failure is stamped when it is counted');
 
@@ -436,8 +447,11 @@ test('a failed password is counted against the account as it is when the check f
  await attempt(()=>{now=at+200;});
  assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:5,locked_until:at+200+15*60_000,updated_at:at+200},'the lock starts when the failure is counted');
 
- const failures=audits.filter(input=>input.action==='auth.login_failed');assert.equal(failures.length,5);
- for(const input of failures)assert.deepEqual(input.metadata,{email:'a@acme.test',reason:'bad_password'});
+ // Each failure is recorded with the reason that holds when the check finishes.
+ const failures=audits.filter(input=>input.action==='auth.login_failed');
+ assert.deepEqual(failures.map(input=>input.metadata),['bad_password','inactive_user','inactive_tenant','locked','unknown_user','bad_password','bad_password','bad_password']
+  .map(reason=>({email:'a@acme.test',reason})));
+ assert.deepEqual(failures.map(input=>[input.actorUserId,input.targetId]),failures.map(input=>input.metadata.reason==='unknown_user'?[null,null]:[user,user]));
 
  reset();failAction='auth.login_failed';
  await assert.rejects(identity.execute('auth.login',request({tenantSlug:'acme',email:'a@acme.test',password:'wrong password'})),/audit unavailable/u);

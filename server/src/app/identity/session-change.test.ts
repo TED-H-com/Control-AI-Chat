@@ -378,6 +378,27 @@ test('revoking one session rechecks the caller and commits with its audit record
   assert.deepEqual(f.sessions(), before);
 });
 
+test('updating the profile rechecks the caller inside its write transaction', async t => {
+  const f = await fixture();
+  t.after(() => f.db.close());
+  const name = () => f.db.prepare('SELECT display_name,updated_at FROM users WHERE tenant_id=? AND id=?').get(f.tenantId, f.userId);
+  const base = f.privateRequest({ displayName: 'Renamed' });
+  const before = name();
+  for (const code of ['UNAUTHENTICATED', 'FORBIDDEN'] as const) {
+    let checks = 0;
+    const lost: RouteRequest = { ...base, tenant: { ...base.tenant!, reauthorize() { checks++; assert.equal(f.db.inTransaction, true); throw new IdentityError(code, 'Refused'); } } };
+    await assert.rejects(f.identity.execute('identity.updateMe', lost), { code });
+    assert.equal(checks, 1);
+    assert.deepEqual(name(), before);
+  }
+  let checks = 0;
+  const live: RouteRequest = { ...base, tenant: { ...base.tenant!, reauthorize() { checks++; assert.equal(f.db.inTransaction, true); } } };
+  f.advance(500);
+  assert.deepEqual((await f.identity.execute('identity.updateMe', live))?.body, { id: f.userId, displayName: 'Renamed' });
+  assert.equal(checks, 1);
+  assert.deepEqual(name(), { display_name: 'Renamed', updated_at: f.now + 500 });
+});
+
 test('signing out other sessions rolls back all revocations if auditing fails', async t => {
   const f = await fixture(false, 'auth.sessions_revoked');
   t.after(() => f.db.close());

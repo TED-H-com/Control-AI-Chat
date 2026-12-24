@@ -267,16 +267,24 @@ export function mountGateway(app:Hono<RouteEnv>,{db,audit,chat,files,forTenant,p
     function usage({usage:u}:Completed){
       return {prompt_tokens:u.inputTokens,completion_tokens:u.outputTokens,total_tokens:u.totalTokens};
     }
+    // A run can fail for another reason after access was withdrawn, for example because no model is
+    // left for the holder. The key is checked again so that failure answers as the refusal it is.
+    function withdrawn(){
+      if(lost)return;
+      try{if(!chatPrincipal())lost=401}
+      catch(e){if(e instanceof IdentityError&&e.code==='FORBIDDEN')lost=403}
+    }
     function failure(){
+      withdrawn();
       if(lost)return error(lost===401?'Invalid key':'Access denied');
       if(budget)return error('Budget limit exceeded');
       return pool?.exhausted?error('Gateway quota exhausted'):denied?error('Policy intervention required'):error('Chat failed');
     }
     function refused(){
-      const status=lost??(budget||pool?.exhausted?429:denied?403:502);
+      const answer=failure(),status=lost??(budget||pool?.exhausted?429:denied?403:502);
       const retry=response.headers.get('Retry-After');
       if(status===429&&retry)c.header('Retry-After',retry);
-      return c.json(failure(),status);
+      return c.json(answer,status);
     }
     if(body.stream){
       let first:unknown;

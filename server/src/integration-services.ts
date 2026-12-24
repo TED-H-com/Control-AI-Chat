@@ -2,7 +2,7 @@ import { createDurableMutationIdempotency } from './app/idempotency/mutation.js'
 import { createHash, randomUUID } from 'node:crypto';
 import type { RouteRequest, RouteResult, ApiRouteServices } from './routes/index.js';
 import type { AvailableAssistant, AvailableModel, Model, RequestPrincipal, Provider } from './shared/api.js';
-import { accountPrincipal } from './lib/identity/principal.js';
+import { accountPrincipal, sessionPrincipal } from './lib/identity/principal.js';
 import type { TenantId } from './shared/types.js';
 import { db } from './lib/db.js';
 import { config } from './config.js';
@@ -59,6 +59,15 @@ export function resolvePrincipal(cookie:string|undefined):RequestPrincipal|null 
   const match=/(?:^|;\s*)__Host-session=([^;]+)/.exec(cookie);
   if (!match?.[1]) return null;
   try { const claims=authorizeAccess(db,decodeURIComponent(match[1]),config.jwtSecret); return claims.mfa?principal(claims.sub,claims.tid,claims.sid):null; } catch { return null; }
+}
+
+/**
+ * Re-reads a principal resolved earlier in the request: null once its session has been revoked or
+ * has expired, or its account no longer resolves. The access token is not verified again, so a
+ * request that outlasts the token is not refused while its session is still live.
+ */
+export function currentPrincipal(resolved:RequestPrincipal):RequestPrincipal|null {
+  return sessionPrincipal(db,resolved,Date.now());
 }
 
 // Every identity event used to be written as `identity.session_created` / `outcome:'success'`, with

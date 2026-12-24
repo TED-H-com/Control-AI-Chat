@@ -20,15 +20,23 @@ export interface TenantContext {
 export type AppVariables = { requestId:string; verifiedClientIp:string; reauthenticate:()=>RequestPrincipal|null; principal:RequestPrincipal; tenant:TenantContext };
 export type AuthResolver = (authorization:string|undefined) => Promise<RequestPrincipal|null>|RequestPrincipal|null;
 
-export function requireAuth(resolvePrincipal:AuthResolver): MiddlewareHandler<{Variables:AppVariables}> {
+/**
+ * `currentPrincipal` re-reads the principal resolved when the request arrived (null once its session
+ * has ended or its account no longer resolves), as `apiV1Authentication` does. Without it, a recheck
+ * resolves the Authorization header again. Writes recheck synchronously inside their transactions,
+ * so an asynchronous resolver needs `currentPrincipal` for its writes to be accepted.
+ */
+export function requireAuth(resolvePrincipal:AuthResolver,currentPrincipal?:(principal:RequestPrincipal)=>RequestPrincipal|null): MiddlewareHandler<{Variables:AppVariables}> {
   return async (c,next) => {
     const authorization = c.req.header('Authorization');
     const principal = await resolvePrincipal(authorization);
     if (!principal) return apiError(c,401,'UNAUTHENTICATED','Authentication required');
     const requestId = c.get('requestId') || crypto.randomUUID();
     // Writes recheck the caller synchronously inside their transactions. A resolver that can only
-    // answer asynchronously cannot do that, so its recheck refuses rather than reusing this answer.
-    c.set('reauthenticate',()=>{
+    // answer asynchronously cannot do that, so without `currentPrincipal` its recheck refuses
+    // rather than reusing this answer.
+    if (currentPrincipal) c.set('reauthenticate',()=>currentPrincipal(principal));
+    else c.set('reauthenticate',()=>{
       const current = resolvePrincipal(authorization);
       if (current instanceof Promise) { current.catch(()=>undefined); return null; }
       return current;
