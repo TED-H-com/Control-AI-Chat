@@ -13,11 +13,14 @@ import type { AuditAppendInput, AuditService } from '../../lib/audit/index.js';
 import { createSession } from '../../lib/identity/sessions.js';
 import type { RouteRequest } from '../../routes/types.js';
 import type { RequestPrincipal, Role, TenantId } from '../../shared/types.js';
+import type { MailMessage } from '../../lib/email/mailer.js';
+import { SETUP_LINK_TTL_MS } from '../../lib/identity/credential-links.js';
+import { createIdentityService } from '../identity/service.js';
 
 const AT = 1_700_000_000_000;
 const jwtSecret = 'j'.repeat(32);
 
-function fixture(failAudit = false, send?: () => Promise<void>) {
+function fixture(failAudit = false, send?: (message?: MailMessage) => Promise<void>) {
   const database = new Database(':memory:');
   database.pragma('foreign_keys = ON');
   runMigrations(database);
@@ -118,9 +121,10 @@ function reviewer(f:ReturnType<typeof fixture>,id:string,decision:'approve'|'rej
 for(const revoke of [true,false]){
   test(`invitation delivery ${revoke?'leaves the link inactive after reviewer revocation':'activates the link for a current reviewer'}`,async t=>{
     const id=randomUUID(),previous=process.env.COMMUNITY_TENANT_SLUG;
-    let sent=0;
-    const f=fixture(false,async()=>{
+    let sent=0,emailed='';
+    const f=fixture(false,async(message?:MailMessage)=>{
       sent++;
+      emailed=message!.text;
       if(revoke)f.database.prepare("UPDATE sessions SET revoked_at=?,revoke_reason='logout' WHERE user_id=?").run(AT,f.userId);
     });
     t.after(()=>{
@@ -135,9 +139,24 @@ for(const revoke of [true,false]){
     const result=await f.adapter.execute('admin.registrations.decide',reviewer(f,id,'approve'));
     assert.equal(sent,1);
     assert.equal(result.status,revoke?401:201);
-    assert.equal(f.database.prepare('SELECT sent_at FROM community_registrations WHERE id=?').pluck().get(id),revoke?null:AT);
-    assert.equal(f.count('SELECT COUNT(*) FROM credential_links'),1);
+    // A refused delivery is cleaned up like a failed one: the link is superseded and the application
+    // can be retried at once instead of staying hidden behind the delivery window.
+    assert.deepEqual(f.database.prepare('SELECT sent_at,delivery_until FROM community_registrations WHERE id=?').get(id),
+      revoke?{sent_at:null,delivery_until:0}:{sent_at:AT,delivery_until:AT+SETUP_LINK_TTL_MS});
+    assert.deepEqual(f.database.prepare('SELECT superseded_at,consumed_at FROM credential_links').all(),[{superseded_at:revoke?AT:null,consumed_at:null}]);
     assert.equal(f.events.length,1);
+    const token=/https:\/\/app\.test\S*#([\w-]+)/u.exec(emailed)?.[1];
+    assert.ok(token,'the email carries the setup link');
+    const identity=createIdentityService({database:f.database,jwtSecret,encryptionKey:{id:'test',key:Buffer.alloc(32,1)},recoveryPepper:'pepper',
+      appOrigin:'https://app.test',now:()=>AT+1,audit:{append(){}}});
+    const redeem=identity.execute('auth.passwordReset',{tenant:null,requestId:'setup',params:{},query:{},headers:new Headers(),
+      body:{token,password:'correct horse battery staple'},rawBody:null});
+    if(revoke)await assert.rejects(redeem,{code:'CREDENTIAL_LINK_INVALID'});
+    else assert.deepEqual((await redeem)?.body,{changed:true,purpose:'setup'});
+    if(revoke){
+      const listed=await f.adapter.execute('admin.registrations.list',f.request(undefined));
+      assert.deepEqual((listed.body as {items:{id:string}[]}).items.map(item=>item.id),[id]);
+    }
   });
 }
 

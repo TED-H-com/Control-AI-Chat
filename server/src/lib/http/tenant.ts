@@ -4,7 +4,8 @@ import { forTenant, type TenantDb } from '../db.js';
 import { apiError } from './errors.js';
 
 export interface TenantContext {
-  /** Recheck the authenticated identity and route grants before committing a write. */
+  /** Recheck the authenticated identity and route grants before committing a write. On success
+   *  `principal` reads as the account's current roles and permissions. */
   readonly reauthorize?:()=>void;
   readonly gatewayAuthorized?:()=>boolean;
   readonly gatewayTools?:import('../../routes/gateway-tools.js').GatewayTools|undefined;
@@ -21,9 +22,17 @@ export type AuthResolver = (authorization:string|undefined) => Promise<RequestPr
 
 export function requireAuth(resolvePrincipal:AuthResolver): MiddlewareHandler<{Variables:AppVariables}> {
   return async (c,next) => {
-    const principal = await resolvePrincipal(c.req.header('Authorization'));
+    const authorization = c.req.header('Authorization');
+    const principal = await resolvePrincipal(authorization);
     if (!principal) return apiError(c,401,'UNAUTHENTICATED','Authentication required');
     const requestId = c.get('requestId') || crypto.randomUUID();
+    // Writes recheck the caller synchronously inside their transactions. A resolver that can only
+    // answer asynchronously cannot do that, so its recheck refuses rather than reusing this answer.
+    c.set('reauthenticate',()=>{
+      const current = resolvePrincipal(authorization);
+      if (current instanceof Promise) { current.catch(()=>undefined); return null; }
+      return current;
+    });
     c.set('principal',principal);
     c.set('tenant',{principal,db:forTenant({tenantId:principal.tenantId}),requestId,now:new Date()});
     await next();

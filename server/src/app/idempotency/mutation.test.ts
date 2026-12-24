@@ -176,3 +176,58 @@ test('a stale dispatched claim can be reclaimed and a refusal does not keep the 
   assert.equal(f.database.prepare("SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key='refused'").pluck().get(),0);
   f.database.close();
 });
+
+class Lost extends Error {}
+const refusing=(request:RouteRequest):RouteRequest=>({...request,tenant:{...request.tenant!,reauthorize(){throw new Lost('lost')}}});
+
+test('stored replays recheck the caller before they are returned',async()=>{
+  const f=fixture(false);
+  const prepared=f.request(f.tenantA,f.actorA,'replay-prepared',{value:1}),dispatched=f.request(f.tenantA,f.actorA,'replay-dispatched',{value:2}),free=f.request(f.tenantA,f.actorA,'replay-free',{value:3});
+  await f.service.executePrepared('item.prepare',prepared,async()=>()=>({status:201,body:{id:'prepared'}}));
+  await f.service.executeDispatched('item.dispatch',dispatched,async()=>()=>({status:200,body:{id:'dispatched'}}));
+  await f.service.executeSideEffectFree('rule.test',free,async()=>({body:{id:'free'}}));
+  let calls=0;
+  await assert.rejects(f.service.executePrepared('item.prepare',refusing(prepared),async()=>{calls++;return()=>({status:201})}),Lost);
+  await assert.rejects(f.service.executeDispatched('item.dispatch',refusing(dispatched),async()=>{calls++;return()=>({status:200})}),Lost);
+  await assert.rejects(f.service.executeSideEffectFree('rule.test',refusing(free),async()=>{calls++;return{body:{}}}),Lost);
+  await assert.rejects(f.service.executeSideEffectFree('rule.test',free,async()=>{calls++;return{body:{}}},()=>{throw new Lost('lost')}),Lost);
+  assert.equal(calls,0);
+  assert.deepEqual(await f.service.executeSideEffectFree('rule.test',free,async()=>{calls++;return{body:{}}},()=>{}),{body:{id:'free'}});
+  f.database.close();
+});
+
+for(const kind of ['executePrepared','executeDispatched'] as const){
+  test(`${kind} rechecks a caller who joined an in-flight request before sharing its result`,async()=>{
+    const f=fixture(false),request=f.request(f.tenantA,f.actorA,'joined-'+kind,{url:'https://example.test'});
+    let release!:()=>void,started!:()=>void,calls=0;
+    const gate=new Promise<void>(resolve=>{release=resolve}),workStarted=new Promise<void>(resolve=>{started=resolve});
+    const first=f.service[kind]('item.dispatch',request,async()=>{calls++;started();await gate;return()=>({status:200,body:{id:'shared'}})});
+    await workStarted;
+    const joined=f.service[kind]('item.dispatch',refusing(request),async()=>{calls++;return()=>({status:200,body:{id:'other'}})});
+    release();
+    assert.deepEqual(await first,{status:200,body:{id:'shared'}});
+    await assert.rejects(joined,Lost);
+    assert.equal(calls,1);
+    f.database.close();
+  });
+}
+
+test('side-effect-free results take their timestamp and the caller checks inside the write transaction',async()=>{
+  const f=fixture(false);
+  let clock=AT;
+  const audit={transact:<T>(work:Parameters<AuditService['transact']>[0])=>{
+    clock+=5_000;
+    return f.database.transaction(()=>work({append:()=>{throw new Error('unused')}})).immediate();
+  }} as Pick<AuditService,'transact'>;
+  const service=createDurableMutationIdempotency({database:f.database,audit,hmacKey:Buffer.alloc(32,1),namespace:'test-mutation',now:()=>clock});
+  const request=f.request(f.tenantA,f.actorA,'free-clock',{value:1});
+  let checked=false;
+  await assert.rejects(service.executeSideEffectFree('rule.test',request,async()=>({body:{}}),()=>{assert.equal(f.database.inTransaction,true);checked=true;throw new Lost('lost')}),Lost);
+  assert.ok(checked);
+  assert.equal(f.database.prepare('SELECT COUNT(*) FROM idempotency_records').pluck().get(),0);
+  const result=await service.executeSideEffectFree('rule.test',request,async()=>{clock+=1_000;return{body:{id:'one'}}});
+  assert.deepEqual(result,{body:{id:'one'}});
+  assert.deepEqual(f.database.prepare('SELECT created_at,updated_at,completed_at FROM idempotency_records').get(),{created_at:clock,updated_at:clock,completed_at:clock});
+  assert.equal(clock,AT+11_000);
+  f.database.close();
+});

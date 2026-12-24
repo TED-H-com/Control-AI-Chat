@@ -403,3 +403,44 @@ test('invalid MFA codes retain the password-failure budget across renewed ticket
  assert.deepEqual(db.prepare('SELECT failed_login_count,locked_until FROM users WHERE tenant_id=? AND id=?').get(tenant,user),{failed_login_count:0,locked_until:null});
  db.close();
 });
+
+test('a failed password is counted against the account as it is when the check finishes',async()=>{
+ const db=fixture(),tenant='11111111-1111-4111-8111-111111111111' as TenantId,user='22222222-2222-4222-8222-222222222222',password='correct horse battery staple',at=1_800_000_000_000;let now=at,failAction:string|null=null;
+ seedTenant(db,tenant,'acme',at);
+ const oldHash=await hashPassword(password),newHash=await hashPassword('a different password');
+ db.prepare('INSERT INTO users(id,tenant_id,email,display_name,password_hash,status,email_verified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(user,tenant,'a@acme.test','A',oldHash,'active',at,at,at);
+ assignRole(db,tenant,user,'member',at);
+ const audits:IdentityAuditInput[]=[],identity=createIdentityService({database:db,jwtSecret:'j'.repeat(32),encryptionKey:{id:'test',key:Buffer.alloc(32,1)},recoveryPepper:'pepper',appOrigin:'https://app.test',now:()=>now,audit:{append(input){if(input.action===failAction)throw new Error('audit unavailable');audits.push(input)}}});
+ const reset=()=>{now=at;db.prepare("UPDATE users SET password_hash=?,status='active',display_name='A',failed_login_count=0,locked_until=NULL,updated_at=? WHERE tenant_id=? AND id=?").run(oldHash,at,tenant,user);};
+ const row=()=>db.prepare('SELECT password_hash,status,failed_login_count,locked_until,updated_at FROM users WHERE tenant_id=? AND id=?').get(tenant,user) as {password_hash:string;status:string;failed_login_count:number;locked_until:number|null;updated_at:number};
+ // The account changes while the submitted password is still being checked.
+ const attempt=async(during:()=>void)=>{
+  const pending=identity.execute('auth.login',request({tenantSlug:'acme',email:'a@acme.test',password:'wrong password'}));
+  during();
+  await assert.rejects(pending,/Invalid email or password/u);
+ };
+
+ reset();await attempt(()=>{now=at+200;db.prepare('UPDATE users SET password_hash=?,failed_login_count=0,updated_at=? WHERE tenant_id=? AND id=?').run(newHash,at+100,tenant,user);});
+ assert.deepEqual(row(),{password_hash:newHash,status:'active',failed_login_count:0,locked_until:null,updated_at:at+100},'a password reset during the check is left untouched');
+
+ reset();await attempt(()=>{now=at+200;db.prepare("UPDATE users SET status='suspended',updated_at=? WHERE tenant_id=? AND id=?").run(at+100,tenant,user);});
+ assert.deepEqual(row(),{password_hash:oldHash,status:'suspended',failed_login_count:0,locked_until:null,updated_at:at+100},'a suspension during the check is left untouched');
+
+ reset();await attempt(()=>{now=at+200;db.prepare("UPDATE users SET display_name='B',updated_at=? WHERE tenant_id=? AND id=?").run(at+100,tenant,user);});
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:1,locked_until:null,updated_at:at+200},'the failure is stamped when it is counted');
+
+ reset();await attempt(()=>{now=at+200;db.prepare("UPDATE users SET display_name='B',updated_at=? WHERE tenant_id=? AND id=?").run(at+300,tenant,user);});
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:1,locked_until:null,updated_at:at+300},'counting a failure never moves the row version backwards');
+
+ reset();db.prepare('UPDATE users SET failed_login_count=4 WHERE tenant_id=? AND id=?').run(tenant,user);
+ await attempt(()=>{now=at+200;});
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:5,locked_until:at+200+15*60_000,updated_at:at+200},'the lock starts when the failure is counted');
+
+ const failures=audits.filter(input=>input.action==='auth.login_failed');assert.equal(failures.length,5);
+ for(const input of failures)assert.deepEqual(input.metadata,{email:'a@acme.test',reason:'bad_password'});
+
+ reset();failAction='auth.login_failed';
+ await assert.rejects(identity.execute('auth.login',request({tenantSlug:'acme',email:'a@acme.test',password:'wrong password'})),/audit unavailable/u);
+ assert.deepEqual(row(),{password_hash:oldHash,status:'active',failed_login_count:0,locked_until:null,updated_at:at},'an unavailable audit sink rolls back the failed-password counter');
+ db.close();
+});

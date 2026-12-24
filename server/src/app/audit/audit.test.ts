@@ -738,6 +738,44 @@ test('approval release distinguishes reviewer role and a fresh MFA authenticatio
   }
 });
 
+test('a role granted approval:decide may deny but not release held content',async()=>{
+  for(const decision of ['deny','approve'] as const){
+    const {db}=queued(),sessionId=randomUUID();
+    db.prepare("UPDATE roles SET key='admin' WHERE tenant_id=?").run(tenantId);
+    seedSession(db,{id:sessionId,authMethod:'mfa',mfaVerifiedAt:AT-1_000,totp:true});
+    const result=await adapter(db).execute('gate.approvalDecision',{...reviewerRequest(db,{decision,reason:'Confirmed sensitive data in the request'},['admin'],sessionId),params:{id:QUEUE.approval}});
+    if(decision==='deny'){
+      assert.deepEqual(result.body,{id:QUEUE.approval,status:'rejected',reason:'Confirmed sensitive data in the request'});
+      assert.equal(db.prepare('SELECT status FROM policy_approval_requests WHERE id=?').pluck().get(QUEUE.approval),'rejected');
+    }else{
+      assert.equal(result.status,403);
+      assert.match(JSON.stringify(result.body),/Only an owner or compliance reviewer may release approved content/);
+      assert.equal(db.prepare('SELECT status FROM policy_approval_requests WHERE id=?').pluck().get(QUEUE.approval),'pending');
+    }
+    db.close();
+  }
+});
+
+test('approve refuses a missing release role, MFA or release worker before expiring a past-due approval',async()=>{
+  const cases=[
+    {name:'stale MFA',role:'owner',method:'password' as const,available:true,status:403,code:'MFA_REQUIRED'},
+    {name:'reviewer role',role:'admin',method:'mfa' as const,available:true,status:403,code:'FORBIDDEN'},
+    {name:'release worker',role:'owner',method:'mfa' as const,available:false,status:503,code:'SERVICE_UNAVAILABLE'},
+  ];
+  for(const item of cases){
+    const {db}=queued(),sessionId=randomUUID();
+    db.prepare('UPDATE roles SET key=? WHERE tenant_id=?').run(item.role,tenantId);
+    seedSession(db,{id:sessionId,authMethod:item.method,mfaVerifiedAt:item.method==='mfa'?AT-1_000:null,totp:true});
+    db.prepare('UPDATE policy_approval_requests SET expires_at_ms=? WHERE tenant_id=? AND id=?').run(AT,tenantId,QUEUE.approval);
+    const result=await adapter(db,item.available).execute('gate.approvalDecision',{...reviewerRequest(db,{decision:'approve',reason:'Reviewed under current policy'},[item.role as 'owner'],sessionId),params:{id:QUEUE.approval}});
+    assert.equal(result.status,item.status,item.name);
+    assert.equal((result.body as {error:{code:string}}).error.code,item.code,item.name);
+    assert.deepEqual(db.prepare('SELECT status,version FROM policy_approval_requests WHERE id=?').get(QUEUE.approval),{status:'pending',version:1},item.name);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM audit_events WHERE tenant_id=? AND action='gate.approval_expired'").pluck().get(tenantId),0,item.name);
+    db.close();
+  }
+});
+
 test('deny closes the approval and violation in the same audited transaction',async()=>{
   const {db,routes}=queued();
   const foreignTenant='12121212-1212-4212-8212-121212121212',foreignDecision='13131313-1313-4313-8313-131313131313';

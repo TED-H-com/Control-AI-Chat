@@ -24,6 +24,7 @@ import type { Mailer, MailMessage } from '../../lib/email/mailer.js';
 import {createIdentityService} from '../identity/service.js';
 import {issueOperatorPasswordLink} from '../../scripts/issue-password-link-core.js';
 import {SETUP_LINK_TTL_MS} from '../../lib/identity/credential-links.js';
+import {IdentityError} from '../../lib/identity/types.js';
 
 /**
  * The admin console's write paths, every one of them, through the real `forTenant`.
@@ -1363,6 +1364,37 @@ test('rule tester POST replays one encrypted result and stays tenant-scoped',asy
   assert.doesNotMatch(stored,/Project Cobalt|Do not disclose/u,'rule-test excerpts must not be cached in plaintext');
   assert.deepEqual(f.events,[],'testing a draft rule must remain unaudited');
   assert.equal(f.count("SELECT COUNT(*) FROM idempotency_records WHERE path='admin-rule-test:gate.test'"),2);
+  f.database.close();
+});
+
+test('a user change without an idempotency key still rechecks the caller inside its transaction',async()=>{
+  const f=fixture();
+  const base=withMatch(f.request({role:'admin'},{id:f.memberId}),AT);base.headers.delete('Idempotency-Key');
+  let checks=0;
+  const lost:RouteRequest={...base,tenant:{...base.tenant!,reauthorize(){checks++;assert.equal(f.database.inTransaction,true);throw new IdentityError('UNAUTHENTICATED','Authentication required')}}};
+  await assert.rejects(f.adapter.execute('admin.users.update',lost),(error:unknown)=>error instanceof IdentityError&&error.code==='UNAUTHENTICATED');
+  assert.equal(checks,1);
+  assert.equal(f.count('SELECT COUNT(*) FROM user_roles WHERE tenant_id=? AND user_id=?',f.tenantId,f.memberId),0);
+  assert.deepEqual(f.events,[]);
+  f.database.close();
+});
+
+test('rule tester rechecks policy.update on the principal its write transaction reads',async()=>{
+  const f=fixture();
+  const testBody={sampleText:'Do not disclose Project Cobalt',rule:{detectorKind:'keyword',direction:'outbound',action:'block',config:{terms:['Project Cobalt']}}};
+  // The route recheck still passes, but the account it reads has lost the role that allows rule testing.
+  const demoted=(key:string):RouteRequest=>{
+    const base=f.request(testBody,{},['admin']);base.headers.set('Idempotency-Key',key);
+    let current=base.tenant!.principal;
+    return {...base,tenant:{...base.tenant!,get principal(){return current},reauthorize(){current={...current,roles:['member']}}}};
+  };
+  const refused=await f.adapter.execute('gate.test',demoted('demoted-rule-test'));
+  assert.equal(refused.status,403);assert.equal(errorMessage(refused),'Missing permission: policy.update');
+  assert.equal(f.count("SELECT COUNT(*) FROM idempotency_records WHERE path='admin-rule-test:gate.test'"),0);
+  const first=f.request(testBody);first.headers.set('Idempotency-Key','replayed-rule-test');
+  assert.equal(((await f.adapter.execute('gate.test',first)).body as {action:string}).action,'block');
+  const replay=await f.adapter.execute('gate.test',demoted('replayed-rule-test'));
+  assert.equal(replay.status,403);assert.equal(errorMessage(replay),'Missing permission: policy.update');
   f.database.close();
 });
 

@@ -149,8 +149,10 @@ export function createChatRoutes(services:ChatPipelineServices,confirmations?:Co
   // stream the original send would have produced — which is why it cannot be a catalog route.
   // No Idempotency-Key: the confirmation token is single use, and that is the replay protection.
   if(confirmations) app.post('/gate/confirmations/:token',async c=>{
-    const tenant=c.get('tenant');if(!tenant)return apiError(c,401,'UNAUTHENTICATED','Authentication required');
-    if(!tenant.principal.permissions.has('chat:use'))return apiError(c,403,'FORBIDDEN','Insufficient permission');
+    if(!c.get('tenant'))return apiError(c,401,'UNAUTHENTICATED','Authentication required');
+    // Like a catalog write, the confirmation carries a recheck its write transaction runs.
+    const tenant=refreshTenant(c,'chat:use');
+    if(tenant instanceof Response)return tenant;
     const begun=await beginWarningConfirmation(confirmations,tenant,c.req.param('token'));
     if(!begun.ok)return apiError(c,begun.status,begun.code,begun.message);
     let eventId=0,lastWrite=Date.now(),closed=false;

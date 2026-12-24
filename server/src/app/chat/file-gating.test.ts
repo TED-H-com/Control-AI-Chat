@@ -214,6 +214,17 @@ test('a policy fingerprint change invalidates every direction-scoped warning con
   f.database.close();
 });
 
+test('a chat run is stamped when its claim is written, not when the request started',async t=>{
+  const f=fixture();t.after(()=>{f.service.stop();f.database.close();});
+  const later=NOW+5_000,key=claim();
+  // Time passes while the run waits for the write lock.
+  const tenant={...f.primary.context,reauthorize(){f.clock.now=later;}} as TenantContext;
+  const {run,assistant}=await f.service.createRun(tenant,{content:'Stamp this',modelId:f.primary.modelId,clientRequestId:randomUUID()},'create',key);
+  assert.equal(run.createdAt,new Date(later).toISOString());assert.equal(assistant.createdAt,new Date(later).toISOString());
+  assert.deepEqual(f.database.prepare('SELECT created_at,updated_at FROM idempotency_records WHERE tenant_id=? AND run_id=?').get(f.primary.tenantId,run.id),{created_at:later,updated_at:later});
+  assert.deepEqual(f.database.prepare('SELECT created_at_ms,updated_at_ms FROM routing_decisions WHERE tenant_id=? AND run_id=?').get(f.primary.tenantId,run.id),{created_at_ms:later,updated_at_ms:later});
+});
+
 for(const expiry of [false,true])test(expiry?'live replay ends on warning cleanup without a closing event':'live replay delivers a terminal event before ending',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const f=fixture({waitingRunTtlMs:5}),tenant=f.primary.context,controller=new AbortController();

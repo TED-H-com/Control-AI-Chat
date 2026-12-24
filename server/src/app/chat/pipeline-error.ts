@@ -1,4 +1,5 @@
 import {errorEnvelope} from '../../lib/http/index.js';
+import {IdentityError} from '../../lib/identity/types.js';
 import {ERROR_REASONS,type ApiError,type ChatMode,type ErrorReason} from '../../shared/api.js';
 
 function errorCode(error:unknown):string {
@@ -13,6 +14,8 @@ export function chatErrorReason(error:unknown):ErrorReason|undefined {
 
 export function governedPipelineError(error:unknown,requestId:string,cancelled:boolean,mode:ChatMode):ApiError['error'] {
   if(cancelled)return errorEnvelope('INTERNAL_ERROR','Run cancelled',requestId,{retryable:false}).error;
+  if(error instanceof IdentityError&&(error.code==='UNAUTHENTICATED'||error.code==='FORBIDDEN'))
+    return errorEnvelope(error.code,error.code==='FORBIDDEN'?'Insufficient permission':'Authentication required',requestId,{retryable:false}).error;
   const code=errorCode(error),ownReason=chatErrorReason(error);
   if(code==='budget_hard_cap_exceeded'||code==='budget_output_too_small'||code==='BUDGET_HARD_LIMIT')return errorEnvelope('BUDGET_HARD_LIMIT','The active budget cannot fund this request',requestId,{retryable:true}).error;
   if(code==='model_not_allowed'||code==='no_models_available'||code==='MODEL_NOT_ALLOWED'){

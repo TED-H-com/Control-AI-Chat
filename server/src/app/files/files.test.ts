@@ -13,6 +13,7 @@ import { forTenant } from '../../lib/db.js';
 import { runMigrations } from '../../lib/migrations/index.js';
 import type { RouteRequest, RouteResult } from '../../routes/types.js';
 import type { FileDetail, RequestPrincipal, TenantId } from '../../shared/types.js';
+import { IdentityError } from '../../lib/identity/types.js';
 
 /**
  * The five file routes were declared in the catalog and implemented by nothing, so every one of them
@@ -135,6 +136,26 @@ test('another tenant\'s file id is a 404, never a 403',async()=>{
   assert.equal(f.database.prepare('SELECT deleted_at FROM project_files WHERE id=?').pluck().get(mine.id),null,'the other tenant must not have deleted it');
   // Uploading into a project belonging to somebody else is the same answer.
   assert.equal((await f.upload(1,TEXT,'evidence.txt','text/plain',f.projects[0])).status,404);
+  f.close();
+});
+
+test('file deletion rechecks the caller and reads the clock inside its write transaction',async()=>{
+  const f=fixture();
+  const created=ok(await f.upload(0,TEXT,'evidence.txt','text/plain'),202) as unknown as FileDetail;
+  const key=String(f.database.prepare('SELECT storage_key FROM project_files WHERE id=?').pluck().get(created.id));
+  const base=f.request(0,{params:{id:created.id},headers:{'If-Match':'*'}});
+  let checks=0;
+  const lost:RouteRequest={...base,tenant:{...base.tenant!,reauthorize(){checks++;assert.equal(f.database.inTransaction,true);throw new IdentityError('UNAUTHENTICATED','Authentication required')}}};
+  await assert.rejects(f.adapter.execute('files.delete',lost),(error:unknown)=>error instanceof IdentityError&&error.code==='UNAUTHENTICATED');
+  assert.equal(checks,1);
+  assert.equal(f.database.prepare('SELECT deleted_at FROM project_files WHERE id=?').pluck().get(created.id),null);
+  assert.equal(existsSync(join(f.root,key)),true);
+  assert.equal(f.events('chat.file_deleted').length,0);
+  const clock:boolean[]=[];
+  const adapter=createFilesAdapter({database:f.database,audit:f.audit,storageRoot:f.root,now:()=>{clock.push(f.database.inTransaction);return AT+60_000}});
+  assert.equal((await adapter.execute('files.delete',f.request(0,{params:{id:created.id},headers:{'If-Match':'*'}}))).status,204);
+  assert.ok(clock.length>0&&clock.every(Boolean),String(clock));
+  assert.equal(f.database.prepare('SELECT deleted_at FROM project_files WHERE id=?').pluck().get(created.id),AT+60_000);
   f.close();
 });
 

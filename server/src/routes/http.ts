@@ -40,15 +40,18 @@ export function refreshTenant(c:RouteContext,permission?:Permission):TenantConte
   if(!sameActor(principal))return apiError(c,401,'UNAUTHENTICATED','Authentication required');
   if(permission&&!principal.permissions.has(permission))return apiError(c,403,'FORBIDDEN','Insufficient permission');
 
-  // Handlers may check roles in addition to the route permission. If any of those roles
-  // disappear during preparation, the earlier authorization cannot be used to commit.
+  // The recheck confirms the same session and the route permission only, and publishes the
+  // principal it read as `tenant.principal`. A handler that also needs a role or another permission
+  // evaluates it against that refreshed principal inside its write transaction, so a promotion
+  // during preparation does not fail the write and a demotion that removes what it needs still does.
+  let current=principal;
   const reauthorize=()=>{
-    const current=resolve();
-    if(!sameActor(current))throw new IdentityError('UNAUTHENTICATED','Authentication required');
-    if((permission&&!current.permissions.has(permission))||principal.roles.some(role=>!current.roles.includes(role)))
-      throw new IdentityError('FORBIDDEN','Insufficient permission');
+    const next=resolve();
+    if(!sameActor(next))throw new IdentityError('UNAUTHENTICATED','Authentication required');
+    if(permission&&!next.permissions.has(permission))throw new IdentityError('FORBIDDEN','Insufficient permission');
+    current=next;
   };
-  const fresh={...tenant,principal,reauthorize};
+  const fresh:TenantContext={...tenant,get principal(){return current},reauthorize};
   c.set('principal',principal);
   c.set('tenant',fresh);
   return fresh;
@@ -66,7 +69,9 @@ export function mountDefinitions(app:Hono<RouteEnv>, services:RouteServices, def
       if (def.idempotency && !c.req.header('Idempotency-Key')) return apiError(c,400,'INVALID_REQUEST','Idempotency-Key is required');
       try {
         let request=await readRequest(c,def);
-        if(def.access==='tenant'&&def.body&&def.body!=='none'){
+        // Every tenant write rechecks after the request is read, with or without a body, so the
+        // handler can recheck again inside its write transaction.
+        if(def.access==='tenant'&&def.method!=='GET'){
           const tenant=refreshTenant(c,def.permission);
           if(tenant instanceof Response)return tenant;
           request={...request,tenant};

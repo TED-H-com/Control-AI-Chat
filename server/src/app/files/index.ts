@@ -315,8 +315,11 @@ export function createFilesAdapter(deps:FilesAdapterDependencies):FilesAdapter {
       const supplied=request.headers.get('If-Match')?.trim()??'';
       if(supplied!=='*'&&supplied.replace(/^W\//,'').replaceAll('"','')!==String(row.created_at))
         return error(request,412,'PRECONDITION_FAILED','The file was modified by another request');
-      const at=now();
+      // The blob lock can wait behind other work, so the caller is rechecked and the time read only
+      // once the write lock is held.
       deps.audit.transact(tx=>{
+        request.tenant!.reauthorize?.();
+        const at=now();
         request.tenant!.db.run(statements.softDelete,at,row.id);
         record(tx,request,'chat.file_deleted','success',row.id,row.project_id,{fileName:row.original_name,byteSize:row.byte_size});
       });
