@@ -178,6 +178,9 @@ try {
     }
     await $('#play').click();
     await $(composer).waitFor();
+    await page.goto(base+'demo/'+url+'#guide');
+    await $('#topics details').first().waitFor();
+    assert.equal(page.url(),base+'demo/lab.html'+url+'#guide');
     assert.deepEqual(errors,[]);
     console.log(width,lang,'passed');
     await page.close();

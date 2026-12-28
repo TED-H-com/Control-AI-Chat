@@ -111,5 +111,11 @@ function Preview(){
     </div>
   </>;
 }
-if(location.hash==='#guide')window.location.replace(lab+'#guide');
-else seed().then(()=>createRoot(document.getElementById('root')).render(<AppErrorBoundary><Preview/></AppErrorBoundary>));
+// Older README links used a fragment on this same document.
+function followGuideLink(){
+  if(location.hash!=='#guide')return false;
+  window.location.replace(lab+'#guide');
+  return true;
+}
+window.addEventListener('hashchange',followGuideLink);
+if(!followGuideLink())seed().then(()=>createRoot(document.getElementById('root')).render(<AppErrorBoundary><Preview/></AppErrorBoundary>));
