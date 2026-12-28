@@ -5,8 +5,8 @@ import { providers, recorded } from '../../site/demo/samples.mjs';
 const copy = [
   [
     'Self-hosted chat and an API gateway for teams. Check text before it leaves, decide which models each group may use, reserve budget and review the decisions in one place.',
-    'Try it without signing in', 'Project website', 'Deploy with Docker', 'Take the eight-step tour',
-    'Start with the meeting reminder. Watch the address turn into `[EMAIL]`, compare four recorded answers, then add `[RESTRICTED]` on a separate first line. The request stops before the model step. Test only fictional data.',
+    'Try the chat without signing in', 'Project website', 'Deploy with Docker', 'Take the eight-step tour',
+    'Open the actual chat interface. Choose **Meeting**, select a provider and send. The address becomes `[EMAIL]` and the recorded answer appears. Send **Block** next, then open **Audit** and click the new event. Use fictional text only. Reset or reload to restore the sample workspace.',
     'The demo runs selected project detectors in your browser. Only the fixed reminder has prerecorded model replies. Edits stay local. The audit trail, budget and key controls are illustrative. No live inference, paid usage, multi-model runs, uploads, tools, account management, real key issuance or persistent storage. Venice, OpenRouter and NVIDIA are available for self-hosting only. The checks can miss sensitive text.',
     'Recorded text models', 'Input / output in USD per million tokens', 'Provider',
     'One low-cost text model per configured provider, selected for short inputs at standard rates. Links lead to provider pricing. The demo incurs no provider charges per visit.',
@@ -15,8 +15,8 @@ const copy = [
   ],
   [
     '一套給團隊自架的 AI 聊天室與 API 閘道。訊息送出前先檢查，依群組指定可用模型，預留費用並集中記錄處置結果。',
-    '免登入，直接試用', '專案網站', '用 Docker 自架', '看八步圖解',
-    '從會議提醒開始，看信箱如何變成 `[EMAIL]`，再切換四家模型閱讀預錄回覆。接著把 `[RESTRICTED]` 獨立放在第一行，請求就會在模型步驟前停下。請只用虛構資料。',
+    '免登入體驗聊天室', '專案網站', '用 Docker 自架', '看八步圖解',
+    '直接進入實際的聊天室。點「會議提醒」，選一家供應商並按「送出」，看信箱變成 `[EMAIL]` 和該模型的預錄回答。再送一次「機密文件」，進「稽核紀錄」點開最新一筆，查看攔下訊息的規則。請只用虛構資料。按「重設」或重新整理即可還原示範工作區。',
     '示範頁在瀏覽器執行專案的部分偵測器。只有固定的會議範例提供模型預錄回覆，自訂文字留在本機。稽核、額度與金鑰均為模擬。未開放即時推論、付費呼叫、多模型協作、上傳、工具、帳號管理、真實金鑰核發及永久儲存。Venice、OpenRouter、NVIDIA 僅自架版提供。偵測可能漏判。',
     '預錄使用的文字模型', '輸入／輸出單價（每百萬 Token，美元）', '供應商',
     '每家已設定的供應商各選一個適用短文字的低價模型，按標準費率列示。點供應商可核對價格。訪客試用不產生模型費用。',
@@ -25,8 +25,8 @@ const copy = [
   ],
   [
     'チーム向けの自社運用型 AI チャットと API ゲートウェイです。送信前に本文を検査し、グループごとにモデルを許可して、予算の確保と判断の記録を一元化します。',
-    'ログインせずに試す', 'プロジェクトサイト', 'Docker で導入', '8 ステップの図解',
-    '会議の案内で、メールアドレスが `[EMAIL]` に変わる様子と 4 社の収録済み回答を確認できます。先頭に `[RESTRICTED]` だけの行を追加すると、モデルの手前で止まります。架空のデータでお試しください。',
+    'ログイン不要のチャット体験', 'プロジェクトサイト', 'Docker で導入', '8 ステップの図解',
+    '実際のチャット画面で「会議案内」とプロバイダーを選んで送信します。メールアドレスが `[EMAIL]` に変わり、収録済みの回答が表示されます。次に「機密文書」を送り、「監査」で最新の記録を開いて遮断したルールを確認します。架空のデータでお試しください。リセットまたは再読み込みで初期状態に戻ります。',
     'デモでは一部の検出器をブラウザーで実行します。収録済み回答は固定の会議例に限ります。編集した文章は端末内で処理します。監査、予算、キーは模擬動作です。リアルタイム推論、課金、複数モデル処理、アップロード、ツール、アカウント管理、実際のキー発行、永続保存は無効です。Venice、OpenRouter、NVIDIA は自社運用時のみ利用できます。検出には見落としもあります。',
     '収録したテキストモデル', '入力／出力単価（100 万トークン当たりの米ドル）', 'プロバイダー',
     '設定済みの各社から短文向けの低価格モデルを一つ選び、標準料金を記載しました。各社のリンクから最新料金を確認できます。デモの閲覧によるモデル利用料は発生しません。',
@@ -41,10 +41,13 @@ for (const [i, lang] of languages.entries()) {
   const site = 'https://ted-h-com.github.io/Control-AI-Chat/';
   const query = '?lang=' + (lang === 'zh' ? 'zh-TW' : lang);
   const demo = site+'demo/'+query;
+  const admin = ['View the admin console','試看管理後台','管理画面を見る'][i];
+  const lab = ['Inspect a message step by step','逐步查看檢查細節','検査の詳細を見る'][i];
   const lines = [
     '<!-- demo:start -->',intro,'',
     '**['+tryIt+']('+demo+')** · ['+tour+']('+site+'demo/tour.html'+query+') · ['+home+']('+site+(lang==='ja'?'?lang=en':query)+') · ['+install+'](docs/DEPLOY.md#the-short-path)',
-    '',start,'','> '+limits,'','<details>','<summary>'+models+' · '+recorded+'</summary>','',
+    '',start,'','['+admin+']('+demo+'&admin=1) · ['+lab+']('+site+'demo/lab.html'+query+')',
+    '','> '+limits,'','<details>','<summary>'+models+' · '+recorded+'</summary>','',
     '| '+vendor+' | Model ID | '+units+' |','| --- | --- | ---: |',
     ...providers.map(p=>'| ['+p.name+']('+p.source+') | `'+p.model+'` | '+p.rates.map(n=>n.toFixed(2)).join(' / ')+' |'),
     '',price,'','</details>','','## '+features,'',paths,'',boundary

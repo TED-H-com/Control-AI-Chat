@@ -1,4 +1,5 @@
 export const labels = {
+  chat:['Chat','聊天室','チャット'],
   tag:['Interactive demo  /  No login','互動示範  /  免登入','体験デモ  /  ログイン不要'],
   title:['What reaches the model?', '模型會看到什麼？','モデルには何が届く？'],
   summary:['Switch examples or edit the text. Checks run in this tab. Only the meeting example plays back recorded replies. No live calls or charges.',

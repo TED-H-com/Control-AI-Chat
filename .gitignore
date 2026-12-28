@@ -20,3 +20,6 @@ backups/
 .idea/
 .vscode/
 web/visual-audit-output/
+
+# Static Pages preview built by web/demo/build.mjs
+web/pages-dist/

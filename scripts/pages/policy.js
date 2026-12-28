@@ -9,7 +9,7 @@ import { strongestAction } from '../../server/src/lib/gate/action.ts';
 import { clearCodePointIndexCache } from '../../server/src/lib/gate/normalize.ts';
 
 const detectors = [new PiiDetector(), new ClassificationTagDetector(), new KeywordDetector(), new InjectionDetector(), new SourceCodeDetector(), new SecretDetector()];
-const rules = [
+export const rules = [
   ['secret', 'block', {categories:['private_key', 'api_token', 'connection_string', 'aws_access_key']}],
   ['source_code', 'flag', {minimumLines:3, minimumScore:4}],
   ['keyword', 'mask', {terms:['ACME']}],
