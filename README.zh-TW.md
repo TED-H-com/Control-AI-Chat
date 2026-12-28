@@ -1,10 +1,82 @@
 # Control AI Chat
 
-[專案介紹與開始使用](https://ted-h-com.github.io/Control-AI-Chat/?lang=zh-TW)
-
 [English](README.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-在自己的基礎架構上，使用自己的模型憑證執行的受治理 AI 聊天系統。
+<!-- demo:start -->
+一套給團隊自架的 AI 聊天室與 API 閘道。訊息送出前先檢查，依群組指定可用模型，預留費用並集中記錄處置結果。
+
+**[免登入，直接試用](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=zh-TW)** · [看八步圖解](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=zh-TW) · [專案網站](https://ted-h-com.github.io/Control-AI-Chat/?lang=zh-TW) · [用 Docker 自架](docs/DEPLOY.md#the-short-path)
+
+從會議提醒開始，看信箱如何變成 `[EMAIL]`，再切換四家模型閱讀預錄回覆。接著把 `[RESTRICTED]` 獨立放在第一行，請求就會在模型步驟前停下。請只用虛構資料。
+
+> 示範頁在瀏覽器執行專案的部分偵測器。只有固定的會議範例提供模型預錄回覆，自訂文字留在本機。稽核、額度與金鑰均為模擬。未開放即時推論、付費呼叫、多模型協作、上傳、工具、帳號管理、真實金鑰核發及永久儲存。Venice、OpenRouter、NVIDIA 僅自架版提供。偵測可能漏判。
+
+<details>
+<summary>預錄使用的文字模型 · 2026-12-28</summary>
+
+| 供應商 | Model ID | 輸入／輸出單價（每百萬 Token，美元） |
+| --- | --- | ---: |
+| [OpenAI](https://developers.openai.com/api/docs/models/gpt-6-luna) | `gpt-6-luna` | 0.10 / 0.50 |
+| [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) | `claude-haiku-5-5` | 0.10 / 0.50 |
+| [Google](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-lite) | `gemini-3.1-flash-lite` | 0.25 / 1.50 |
+| [xAI](https://docs.x.ai/developers/models/grok-4.3) | `grok-4.3` | 1.25 / 2.50 |
+
+每家已設定的供應商各選一個適用短文字的低價模型，按標準費率列示。點供應商可核對價格。訪客試用不產生模型費用。
+
+</details>
+
+## 功能指南
+
+以下路徑屬於自架環境，能看到的畫面依帳號權限而定。
+
+只有經過這套服務的對話與程式請求才套用規則。串接時使用支援的 Chat Completions 子集、`/api/gateway/v1`、程式金鑰與 enforce 授權。稽核事件用來追查處置結果，無法保證還原完整原文。
+
+### 日常對話
+
+- **選擇回答方式** (`/chat`)
+  讓系統自動選模，或指定 OpenAI、Anthropic、Google、xAI。可選語氣、角色，在支援的模型上調整推理強度。回答途中可停止，也能重新產生或編輯原訊息再送出。
+- **多模型協作** (`/chat`)
+  撰寫提案時可選多模型模式，讓符合資格的模型依序起草、評論、提出替案、修訂、整合為一份答覆。五個步驟可能比單次呼叫花費更多。
+- **找回先前的討論** (`/search` · `/archived`)
+  替常用對話改名、釘選，透過搜尋找回討論。結案後可封存，日後再還原。封存仍保留對話並適用原有保留政策。
+- **按專案整理文件** (`/projects` · `/chat`)
+  建立專案，為其中的對話設定共用指示。附加 PDF、DOCX、XLSX、PPTX、TXT、CSV 或 Markdown 檔案，系統會先檢查擷取文字，再納入模型上下文。
+- **重複使用工作流程** (`/skills` · `/admin/assistants`)
+  用個人或組織技能執行例行任務。管理員可為團隊助理設定指示與模型。若選擇從公開網址起草助理，伺服器會連外讀取該頁。
+
+### 成員與費用
+
+- **讓團隊加入** (`/admin/users` · `/admin/roles` · `/admin/groups`)
+  邀請成員或審核社群申請。啟用後，依角色確認管理權限，再依群組授予供應商與模型存取權。用一般成員帳號確認可見範圍。
+- **偏好設定與帳號復原** (`/settings` · `/admin/settings`)
+  在個人設定切換語言、主題與訊息資訊顯示，設定 TOTP 驗證或登出。工作區設定由管理端另行維護。若要寄送復原信，需設定 SMTP。
+- **接上第一個模型** (`/admin/providers` · `/admin/models`)
+  設定供應商憑證，啟用一個模型並核對代號、Token 上限、能力及單價。先讓測試群組試用，再設為預設。目錄價格是可調整的估值。
+- **掌握預算與用量** (`/admin/budgets` · `/admin/analytics`)
+  依範圍與週期設定提醒和硬上限。伺服器送出前先預留費用，完成後結算。到分析頁比較請求數、Token 用量、支出與錯誤率。
+
+### 政策與審核
+
+- **保護專案代號** (`/admin/detectors` · `/admin/custom-terms` · `/admin/policies`)
+  查看偵測器，加入 ORBIT 等自訂詞彙，並設定送出及回覆時適用的規則。先用虛構文字測試處置結果，再擴大適用範圍。
+- **處理待審訊息** (`/admin/compliance` · `/admin/violations`)
+  核對法遵設定及觸發違規的規則。警告由傳送者確認，待審請求則由審核人員處理。能否放行取決於角色、多因素驗證與該筆請求的狀態。
+- **追查處置原因** (`/admin` · `/admin/audit` · `/admin/assets`)
+  從總覽找出異常，篩選稽核事件並查看紀錄。擁有者與法遵審核者可匯出 CSV、JSON 或 NDJSON。唯讀資產頁可盤點專案與技能。
+- **保留調查所需資料** (`/admin/retention`)
+  確認資料保留期限。擁有者或法遵審核者可在到期前對相關內容設定法律保存，日後再解除。已清除的文字無法透過法律保存復原。
+
+### 串接與維運
+
+- **串接外部程式** (`/settings`)
+  取得授權後建立程式金鑰，當下複製保存。列出允許的模型，送出多輪對話並選擇 JSON 或 SSE 串流。附件和工具呼叫需另授權。不用時請撤銷金鑰。
+- **管理閘道權限** (`/settings`)
+  獲委派的擁有者可依優先序或隨機分配上游金鑰，設定次數、Token 與費用上限，監看或封鎖存取。設定帳單來源後可核對當月支出。
+- **部署與驗收** (`./install.sh` · `scripts/verify-install.sh`)
+  使用 Docker Compose 搭配 Caddy HTTPS 或 Cloudflare Tunnel。妥善保管初始擁有者密碼，驗證安裝結果，演練資料庫、上傳檔與設定的還原，再邀請成員。
+<!-- demo:end -->
+
+## 資料會傳到哪裡
 
 員工可在同一個工作空間使用支援的模型目錄。公司可控制各群組能使用哪些已設定模型、
 費用多少，以及稽核人員看得到什麼。除了所選功能必須使用的對外連線，應用程式內容都留在您的

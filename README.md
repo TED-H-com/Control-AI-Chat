@@ -1,10 +1,82 @@
 # Control AI Chat
 
-[Project website](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [繁體中文介紹](https://ted-h-com.github.io/Control-AI-Chat/?lang=zh-TW)
-
 [English](README.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-Governed AI chat that runs on your own infrastructure, using your own model credentials.
+<!-- demo:start -->
+Self-hosted chat and an API gateway for teams. Check text before it leaves, decide which models each group may use, reserve budget and review the decisions in one place.
+
+**[Try it without signing in](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=en)** · [Take the eight-step tour](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=en) · [Project website](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [Deploy with Docker](docs/DEPLOY.md#the-short-path)
+
+Start with the meeting reminder. Watch the address turn into `[EMAIL]`, compare four recorded answers, then add `[RESTRICTED]` on a separate first line. The request stops before the model step. Test only fictional data.
+
+> The demo runs selected project detectors in your browser. Only the fixed reminder has prerecorded model replies. Edits stay local. The audit trail, budget and key controls are illustrative. No live inference, paid usage, multi-model runs, uploads, tools, account management, real key issuance or persistent storage. Venice, OpenRouter and NVIDIA are available for self-hosting only. The checks can miss sensitive text.
+
+<details>
+<summary>Recorded text models · 2026-12-28</summary>
+
+| Provider | Model ID | Input / output in USD per million tokens |
+| --- | --- | ---: |
+| [OpenAI](https://developers.openai.com/api/docs/models/gpt-6-luna) | `gpt-6-luna` | 0.10 / 0.50 |
+| [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) | `claude-haiku-5-5` | 0.10 / 0.50 |
+| [Google](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-flash-lite) | `gemini-3.1-flash-lite` | 0.25 / 1.50 |
+| [xAI](https://docs.x.ai/developers/models/grok-4.3) | `grok-4.3` | 1.25 / 2.50 |
+
+One low-cost text model per configured provider, selected for short inputs at standard rates. Links lead to provider pricing. The demo incurs no provider charges per visit.
+
+</details>
+
+## Feature guide
+
+Paths below refer to your own installation. Permissions determine which screens are available.
+
+A browser or script must send requests through this deployment for its rules to apply. For API clients, use the supported Chat Completions subset at `/api/gateway/v1` with a program key and an enforce grant. Audit events describe decisions. Do not rely on them to recover the full original message.
+
+### Everyday chat
+
+- **Choose how to answer** (`/chat`)
+  Use Auto for routing or pin OpenAI, Anthropic, Google or xAI. Set a tone and role. On supported models, choose a reasoning effort. Stop a reply, retry it or edit your message and send it again.
+- **Combine several models** (`/chat`)
+  For a proposal, select multi-model mode. Eligible models draft, critique, propose an alternative, refine and consolidate a single answer. The five steps can cost more than a single call.
+- **Find an earlier decision** (`/search` · `/archived`)
+  Rename and pin active threads. Search for a conversation, move finished work to the archive and restore it later. Archiving keeps the thread and its retention policy in effect.
+- **Work from documents** (`/projects` · `/chat`)
+  Create a project with shared instructions for its conversations. Attach a PDF, DOCX, XLSX, PPTX, TXT, CSV or Markdown file. Extracted text is inspected before it can enter model context.
+- **Reuse a workflow** (`/skills` · `/admin/assistants`)
+  Run a personal or organization skill for a recurring task. For a team assistant, an administrator configures instructions and a model. Drafting from a public URL fetches that page externally.
+
+### People and costs
+
+- **Onboard a team** (`/admin/users` · `/admin/roles` · `/admin/groups`)
+  Invite a user or review a community application. After activation, check their role for console permissions and their groups for provider and model access. Test with a member account.
+- **Personalize and recover access** (`/settings` · `/admin/settings`)
+  Change language, theme and message metadata display in personal settings. Set up TOTP or sign out. Workspace settings are separate. Configure SMTP for email recovery.
+- **Connect a model** (`/admin/providers` · `/admin/models`)
+  Configure the provider credential, enable one model and check its ID, token limits, capabilities and prices. Give a test group access before making it the default. Catalog prices are editable estimates.
+- **Keep spending predictable** (`/admin/budgets` · `/admin/analytics`)
+  Set warning and hard limits for the intended scope and period. The server reserves funds before dispatch and settles usage afterward. Compare request counts, token use, spend and error rates in analytics.
+
+### Policy and review
+
+- **Protect a project name** (`/admin/detectors` · `/admin/custom-terms` · `/admin/policies`)
+  Inspect the detector list, add a term such as ORBIT, then choose which rules apply to requests and replies. Try a harmless example and verify the resulting action before widening the scope.
+- **Review held messages** (`/admin/compliance` · `/admin/violations`)
+  Check compliance settings and inspect the rule behind a violation. A warning asks the sender to confirm. A held request needs reviewer action. Release depends on the role, MFA and whether the item is still eligible.
+- **Trace a decision** (`/admin` · `/admin/audit` · `/admin/assets`)
+  Start with the dashboard, filter audit events and inspect the matching record. Owners and compliance reviewers can export CSV, JSON or NDJSON. The read-only assets view inventories projects and skills.
+- **Preserve evidence** (`/admin/retention`)
+  Review the retention window. Before expiry, an owner or compliance reviewer can put a legal hold on relevant content and later release it. A hold cannot restore already purged text.
+
+### Integrations and operations
+
+- **Connect an application** (`/settings`)
+  After a grant, create a program key and copy it once. List permitted models, send a multi-turn request and choose JSON or SSE. Files and tool calls need explicit access. Revoke unused keys.
+- **Manage gateway access** (`/settings`)
+  A delegated owner can allocate upstream slots by priority or randomly, set call, token and cost caps, monitor or block access and reconcile monthly spend when a billing source is configured.
+- **Deploy and verify** (`./install.sh` · `scripts/verify-install.sh`)
+  Choose Docker Compose with Caddy HTTPS or a Cloudflare Tunnel. Save the initial owner password securely. Verify the installation and rehearse restoring the database, uploads and configuration before inviting users.
+<!-- demo:end -->
+
+## Where data goes
 
 Your employees get one workspace for the supported model catalog. Your company controls which
 configured models each group may use, what they cost, and what auditors see. Application content

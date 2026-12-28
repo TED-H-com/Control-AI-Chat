@@ -2,6 +2,10 @@
 
 This notice describes the public Control AI Chat project and this release (v1.0.x). It is not an operator's privacy notice.
 
+## Public browser demo
+
+GitHub Pages serves the static site. Use fictional examples only. Selected text checks run in your browser. The demo code does not transmit edits, call a model or save conversations. Model replies were recorded in advance using a fixed fictional example. The eight most recent checks are kept in page memory. The optional JSON download includes time, decision, rule categories and the replayed model ID, without message text. Reset clears the earlier entries and loads the initial example. Files you download remain on your device. The project homepage remembers the selected language. The site host handles normal requests for page assets.
+
 ## The maintainers do not receive deployment data
 
 The maintainers publish source code. They do not operate a Control AI Chat service, host deployments, provide a relay, or receive prompts, uploaded files, conversations, account data, audit records, or configuration from an operator's deployment. There is no project account to which a deployment reports.

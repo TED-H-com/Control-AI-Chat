@@ -5,7 +5,7 @@
   "mark": "CA",
   "palette": "blue",
   "default_branch": "main",
-  "verified": "2026-12-24",
+  "verified": "2026-12-28",
   "license": {
     "label": "MIT",
     "href": "LICENSE"
@@ -15,89 +15,99 @@
     "zh": "AI 聊天，由你掌握權限"
   },
   "description": {
-    "en": "Self-hosted AI chat with group permissions, content checks, budgets, audit records and retention. Use your own provider credentials.",
-    "zh": "自架 AI 聊天系統，整合群組權限、內容檢查、預算、稽核與資料保留。使用自己的模型供應商憑證。"
+    "en": "Self-host AI chat and a program gateway. Try five types of checks, seven decisions and recorded replies from four providers. No login required.",
+    "zh": "給人和程式共用的自架 AI 檢查點。免登入試用五類檢查、七種處置，查看四家供應商的預錄回覆。"
   },
   "hero": {
     "eyebrow": {
-      "en": "For teams running their own AI workspace",
-      "zh": "給自己管理 AI 工作空間的團隊"
+      "en": "Open source · Self-hosted · MIT",
+      "zh": "MIT 開源 · 自行架設"
     },
     "headline": {
-      "en": "One place to chat. Clear controls around it.",
-      "zh": "一起使用 AI，權限與紀錄都清楚。"
+      "en": "What can your team send to AI?",
+      "zh": "同事把資料貼給 AI，哪些該攔？"
     },
     "lede": {
-      "en": "Review new members before they join. Use browser chat or issue revocable keys for multi-turn conversations, SSE, tools and project files.",
-      "zh": "新會員須先經人工審核。可用網頁聊天，也可簽發能撤銷的程式金鑰，支援多輪對話、SSE 串流、工具與專案附件。"
+      "en": "Check a meeting reminder, hide the email address and see what reaches the model. Try it in your browser with four recorded replies. Your edits stay on this page.",
+      "zh": "從一封會議提醒開始，遮掉信箱，看看模型會收到什麼。四家模型回覆已預錄，自訂文字只在瀏覽器內檢查。"
     },
     "primary": {
       "href": {
-        "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/README.md",
-        "zh": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/README.zh-TW.md"
+        "en": "demo/?lang=en",
+        "zh": "demo/?lang=zh-TW"
       },
       "label": {
-        "en": "Read the installation guide",
-        "zh": "閱讀安裝指南"
+        "en": "Try it without signing in →",
+        "zh": "免登入，直接試用 →"
       }
     },
     "secondary": {
-      "href": "#features",
+      "href": {
+        "en": "demo/tour.html?lang=en",
+        "zh": "demo/tour.html?lang=zh-TW"
+      },
       "label": {
-        "en": "Explore the controls",
-        "zh": "看看有哪些控制"
+        "en": "See all 8 steps",
+        "zh": "看八步圖解"
       }
     },
     "notes": [
       {
-        "en": "Self-hosted",
-        "zh": "自行架設"
+        "en": "No live API calls",
+        "zh": "不即時呼叫 API"
       },
       {
-        "en": "Your provider credentials",
-        "zh": "使用自己的供應商憑證"
+        "en": "No demo charges",
+        "zh": "試用不計費"
       },
       {
-        "en": "Public source v1.0.4",
-        "zh": "公開原始碼 v1.0.4"
+        "en": "Source v1.0.4",
+        "zh": "原始碼 v1.0.4"
       }
     ],
     "visual": {
       "type": "receipt",
       "top": {
-        "en": "A request through the workspace",
-        "zh": "一個請求經過工作空間"
+        "en": "Inside the meeting example",
+        "zh": "會議提醒的處理紀錄"
       },
       "meta": {
-        "en": "Illustrated request flow",
-        "zh": "請求流程示意"
+        "en": "Browser demo",
+        "zh": "瀏覽器示範"
       },
       "rows": [
         {
           "label": {
-            "en": "Check group access",
-            "zh": "檢查群組權限"
+            "en": "Read the draft",
+            "zh": "讀取提醒草稿"
           },
           "state": "ok"
         },
         {
           "label": {
-            "en": "Inspect content and reserve budget",
-            "zh": "檢查內容並保留預算"
+            "en": "Replace the address with [EMAIL]",
+            "zh": "把收件人信箱換成 [EMAIL]"
           },
           "state": "ok"
         },
         {
           "label": {
-            "en": "Call the selected provider",
-            "zh": "呼叫選定的供應商"
+            "en": "Check the sample budget",
+            "zh": "檢查模擬預算"
           },
           "state": "ok"
         },
         {
           "label": {
-            "en": "Inspect the reply and record usage",
-            "zh": "檢查回覆並記錄用量"
+            "en": "Inspect a recorded reply",
+            "zh": "檢查預錄回覆"
+          },
+          "state": "ok"
+        },
+        {
+          "label": {
+            "en": "Show a sample audit event",
+            "zh": "顯示模擬稽核事件"
           },
           "state": "ok"
         }
@@ -110,68 +120,68 @@
       "zh": "能做什麼"
     },
     "title": {
-      "en": "A workspace with rules you can inspect.",
-      "zh": "規則看得見的工作空間。"
+      "en": "What you can run on your own server",
+      "zh": "自架版能做什麼？"
     },
     "items": [
       {
         "title": {
-          "en": "Group permissions",
-          "zh": "群組權限"
+          "en": "Conversations and projects",
+          "zh": "對話與專案"
         },
         "body": {
-          "en": "Approve each application and send a single-use link. Assign providers and models by group. Limit program keys separately.",
-          "zh": "每筆申請核准後寄送一次性啟用連結。依群組指定供應商和模型，另行授權程式金鑰。"
+          "en": "Search or archive chats, reuse skills and assistants, and add project instructions. Select a provider or use automatic or multi-model routing.",
+          "zh": "搜尋或封存對話，使用技能、助理與專案指示。可指定供應商、自動選模或多模型協作。"
         }
       },
       {
         "title": {
-          "en": "Content checks",
-          "zh": "內容檢查"
+          "en": "Members and access",
+          "zh": "成員與權限"
         },
         "body": {
-          "en": "Inspect prompts, extracted uploads and responses for sensitive content. Apply configured actions from flagging and redaction to blocking or approval.",
-          "zh": "檢查提示詞、上傳檔案擷取文字與回覆中的敏感內容，依設定標記、遮蔽、阻擋或要求核准。"
+          "en": "Invite users or review applications. Configure roles, group access to providers and models, TOTP and account recovery.",
+          "zh": "邀請使用者或審核申請。管理角色、各群組可用的供應商與模型、TOTP 驗證及帳號復原。"
         }
       },
       {
         "title": {
-          "en": "Budget control",
-          "zh": "預算控制"
+          "en": "Text and files",
+          "zh": "文字與檔案"
         },
         "body": {
-          "en": "Delegated owners set daily or monthly call, token and cost limits in Settings. Compare local usage with provider statements.",
-          "zh": "獲授權的擁有者可在設定頁限制每日或每月的次數、Token 與費用，並核對供應商帳單。"
+          "en": "Check prompts, text extracted from PDFs and office files, and model replies. Configure terms and rules, from allowing content to holding it for review.",
+          "zh": "檢查提示詞、PDF 與辦公文件的擷取文字及模型回覆。可自訂詞彙與規則，決定放行、遮蔽、阻擋或送審。"
         }
       },
       {
         "title": {
-          "en": "Audit exports",
-          "zh": "稽核匯出"
+          "en": "Budget and usage",
+          "zh": "預算與用量"
         },
         "body": {
-          "en": "Keep append-only, hash-chained audit records and export CSV, JSON or NDJSON for review.",
-          "zh": "保留只能附加、以雜湊鏈串接的稽核紀錄，並匯出 CSV、JSON 或 NDJSON 供檢視。"
+          "en": "Set spending limits and review usage by group. Reserve before dispatch and settle afterward. See requests, tokens and errors in analytics.",
+          "zh": "設定支出上限，按群組查看用量。呼叫前先預留費用，事後結算。分析頁可查看請求數、Token 與錯誤率。"
         }
       },
       {
         "title": {
-          "en": "Retention and holds",
-          "zh": "資料保留與保存"
+          "en": "Program keys",
+          "zh": "程式金鑰"
         },
         "body": {
-          "en": "Apply workspace retention windows and scoped legal holds. Overdue content is removed in bounded batches.",
-          "zh": "套用工作空間的保留期限與指定範圍的法律保存，過期內容以有上限的批次清除。"
+          "en": "Issue revocable keys for compatible Chat Completions clients. Control access to models, SSE, attachments and tools. Upstream credentials stay with the operator.",
+          "zh": "為相容的 Chat Completions 用戶端核發可撤銷的金鑰。可使用 SSE 串流，依授權使用模型、附件與工具。上游憑證由營運者保管。"
         }
       },
       {
         "title": {
-          "en": "Files and models",
-          "zh": "檔案與模型"
+          "en": "Audit and retention",
+          "zh": "稽核與保留"
         },
         "body": {
-          "en": "Extract text from common office files and PDFs. Connect configured APIs from seven built-in providers or a validated HTTPS endpoint.",
-          "zh": "從常見 Office 檔案與 PDF 擷取文字，連接七家內建供應商的已設定 API，或通過驗證的 HTTPS 端點。"
+          "en": "Review violations, export hash-chained audit events and set retention periods. Place legal holds on relevant content before it expires.",
+          "zh": "審核違規事件，匯出雜湊鏈串接的稽核紀錄。設定保留期限，並可在內容到期前套用法律保存。"
         }
       }
     ]
@@ -254,8 +264,8 @@
       "zh": "公開原始碼，自行部署使用。"
     },
     "intro": {
-      "en": "Version 1.0.0 was the first tagged release. Install version 1.0.4 from source on a server you operate. This repository does not supply a hosted service.",
-      "zh": "1.0.0 是首個加上版本標籤的發行版。請在自己管理的主機上從原始碼安裝 1.0.4。這個儲存庫不提供託管服務。"
+      "en": "The interactive demo has no live model calls, file upload, tools, multi-model runs, accounts or permanent storage. To enable these features, install v1.0.4 using your own provider credentials.",
+      "zh": "互動示範未開放即時模型呼叫、檔案上傳、工具、多模型協作、帳號或永久儲存。請自行安裝 v1.0.4，使用自己的供應商憑證。"
     },
     "works": [
       {
@@ -316,10 +326,30 @@
         "en": "Reviewed",
         "zh": "查核日期"
       },
-      "value": "2026-12-24"
+      "value": "2026-12-28"
     }
   ],
   "links": [
+    {
+      "href": {
+        "en": "demo/?lang=en",
+        "zh": "demo/?lang=zh-TW"
+      },
+      "label": {
+        "en": "Interactive demo",
+        "zh": "互動試用"
+      }
+    },
+    {
+      "href": {
+        "en": "demo/?lang=en#guide",
+        "zh": "demo/?lang=zh-TW#guide"
+      },
+      "label": {
+        "en": "Feature guide",
+        "zh": "功能指南"
+      }
+    },
     {
       "href": {
         "en": "https://github.com/TED-H-com/Control-AI-Chat/blob/main/PRIVACY.md",
@@ -420,50 +450,50 @@
   },
   "flow": {
     "nav": {
-      "en": "Sample walkthrough",
-      "zh": "示範流程"
+      "en": "How it works",
+      "zh": "操作流程"
     },
     "kicker": {
-      "en": "Verified in a local test",
-      "zh": "已在本機測試"
+      "en": "Try the same message twice",
+      "zh": "同一封信，試兩次"
     },
     "title": {
-      "en": "From a chat decision to its audit record",
-      "zh": "從聊天判定到稽核紀錄"
+      "en": "One address to hide. One document to stop.",
+      "zh": "遮掉一個信箱，攔下一份機密文件。"
     },
     "intro": {
-      "en": "Local test with simulated mail and model replies. It is not a live trial and does not measure provider billing. With 50,000 rejected applications, the first-page query median fell from 5.42 to 0.178 ms over 100 warm runs.",
-      "zh": "測試使用模擬郵件和模型回覆，並非線上試用，也不代表實際供應商帳單。本機資料庫有 5 萬筆已拒絕申請，暖機後查詢待審首頁 100 次，中位數從 5.42 降到 0.178 毫秒。"
+      "en": "The demo uses selected detectors from the project. The audit trail, key status and budgets are simulated. Use fictional data.",
+      "zh": "示範頁使用專案內的部分偵測器，稽核、金鑰狀態與額度為模擬。請只用虛構資料。"
     },
     "steps": [
       {
         "title": {
-          "en": "An allowed message reaches the model",
-          "zh": "允許的訊息送達模型"
+          "en": "Review the outgoing text",
+          "zh": "看送出前的文字"
         },
         "body": {
-          "en": "A signed-in member sends a sample meeting request. The simulated model replies, and the workspace records the reported usage.",
-          "zh": "已登入的成員送出一則會議範例訊息。模擬模型回覆，工作空間記錄回報的用量。"
+          "en": "Open the meeting example. The address becomes [EMAIL]. Switch providers to read recorded replies to the same redacted prompt.",
+          "zh": "開啟會議提醒，信箱會變成 [EMAIL]。切換供應商，查看同一則遮蔽後提示詞的預錄回覆。"
         }
       },
       {
         "title": {
-          "en": "A second message is stopped",
-          "zh": "第二則訊息被攔下"
+          "en": "Stop a confidential request",
+          "zh": "攔下機密請求"
         },
         "body": {
-          "en": "A workspace rule blocks the next sample message before it reaches the model. The member sees that the message was not sent.",
-          "zh": "工作空間規則在下一則範例訊息送往模型前將它攔下，成員會看到訊息未傳送的提示。"
+          "en": "Choose Restricted or add [RESTRICTED] on its own first line. The content check stops the request before the model step.",
+          "zh": "選「機密文件」，或在第一行單獨加上 [RESTRICTED] 再執行檢查。請求會在模型步驟前停止。"
         }
       },
       {
         "title": {
-          "en": "A reviewer follows the audit trail",
-          "zh": "法遵審核者追查稽核紀錄"
+          "en": "Follow the decision",
+          "zh": "追查判定結果"
         },
         "body": {
-          "en": "A compliance reviewer can export the matching records. An ordinary workspace admin can view them but cannot export them.",
-          "zh": "法遵審核者可以匯出對應紀錄；一般工作空間管理員可以查看，但不能匯出。"
+          "en": "Simulate an exhausted budget or a revoked program key. See which step stopped the request. Download the sample log as JSON without message text.",
+          "zh": "模擬預算用完或程式金鑰被撤銷，看請求在哪一步停止。可下載不含原文的 JSON 示範紀錄。"
         }
       }
     ]
