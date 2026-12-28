@@ -28,8 +28,8 @@
       "zh": "同事把資料貼給 AI，哪些該攔？"
     },
     "lede": {
-      "en": "Check a meeting reminder, hide the email address and see what reaches the model. Try it in your browser with four recorded replies. Your edits stay on this page.",
-      "zh": "從一封會議提醒開始，遮掉信箱，看看模型會收到什麼。四家模型回覆已預錄，自訂文字只在瀏覽器內檢查。"
+      "en": "Try the real chat interface and admin console without an account. Send a meeting reminder, see the address disappear and open the audit event. Four providers have recorded replies. Your edits stay in this tab.",
+      "zh": "免登入操作真正的聊天室與管理後台。送一封會議提醒，看信箱如何被遮蔽，再去稽核紀錄查看判定。四家模型回覆已預錄，自己輸入的文字只在本機檢查。"
     },
     "primary": {
       "href": {
@@ -37,8 +37,8 @@
         "zh": "demo/?lang=zh-TW"
       },
       "label": {
-        "en": "Try it without signing in →",
-        "zh": "免登入，直接試用 →"
+        "en": "Open the chat demo →",
+        "zh": "免登入，進聊天室 →"
       }
     },
     "secondary": {
@@ -342,8 +342,8 @@
     },
     {
       "href": {
-        "en": "demo/?lang=en#guide",
-        "zh": "demo/?lang=zh-TW#guide"
+        "en": "demo/lab.html?lang=en#guide",
+        "zh": "demo/lab.html?lang=zh-TW#guide"
       },
       "label": {
         "en": "Feature guide",
@@ -454,8 +454,8 @@
       "zh": "操作流程"
     },
     "kicker": {
-      "en": "Try the same message twice",
-      "zh": "同一封信，試兩次"
+      "en": "From chat to audit",
+      "zh": "從聊天室到稽核紀錄"
     },
     "title": {
       "en": "One address to hide. One document to stop.",
@@ -468,12 +468,12 @@
     "steps": [
       {
         "title": {
-          "en": "Review the outgoing text",
-          "zh": "看送出前的文字"
+          "en": "Send a reminder",
+          "zh": "送出會議提醒"
         },
         "body": {
-          "en": "Open the meeting example. The address becomes [EMAIL]. Switch providers to read recorded replies to the same redacted prompt.",
-          "zh": "開啟會議提醒，信箱會變成 [EMAIL]。切換供應商，查看同一則遮蔽後提示詞的預錄回覆。"
+          "en": "Choose Meeting, pick a provider and send. The email becomes [EMAIL]. Repeat with another provider to see its recorded answer.",
+          "zh": "點「會議提醒」，選一家供應商，按「送出」。信箱會變成 [EMAIL]。換一家再試，就能看到另一家模型的預錄回答。"
         }
       },
       {
@@ -482,8 +482,8 @@
           "zh": "攔下機密請求"
         },
         "body": {
-          "en": "Choose Restricted or add [RESTRICTED] on its own first line. The content check stops the request before the model step.",
-          "zh": "選「機密文件」，或在第一行單獨加上 [RESTRICTED] 再執行檢查。請求會在模型步驟前停止。"
+          "en": "Send the Block example or put [RESTRICTED] on a line by itself at the top. The chat shows why the message stopped.",
+          "zh": "選「機密文件」，或在第一行單獨加上 [RESTRICTED] 再按「送出」。聊天室會顯示訊息被攔下的原因。"
         }
       },
       {
@@ -492,8 +492,8 @@
           "zh": "追查判定結果"
         },
         "body": {
-          "en": "Simulate an exhausted budget or a revoked program key. See which step stopped the request. Download the sample log as JSON without message text.",
-          "zh": "模擬預算用完或程式金鑰被撤銷，看請求在哪一步停止。可下載不含原文的 JSON 示範紀錄。"
+          "en": "Open Audit and click the newest event to see the rule. Admin shows the policy map and sample budgets. For all seven decisions and a JSON download, open Policy lab.",
+          "zh": "按「稽核紀錄」，點開最新事件查看規則。「管理後台」可查看規則對照與預算。「檢查細節」可試七種處置，下載不含原文的 JSON 紀錄。"
         }
       }
     ]

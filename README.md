@@ -5,9 +5,11 @@
 <!-- demo:start -->
 Self-hosted chat and an API gateway for teams. Check text before it leaves, decide which models each group may use, reserve budget and review the decisions in one place.
 
-**[Try it without signing in](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=en)** · [Take the eight-step tour](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=en) · [Project website](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [Deploy with Docker](docs/DEPLOY.md#the-short-path)
+**[Try the chat without signing in](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=en)** · [Take the eight-step tour](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=en) · [Project website](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [Deploy with Docker](docs/DEPLOY.md#the-short-path)
 
-Start with the meeting reminder. Watch the address turn into `[EMAIL]`, compare four recorded answers, then add `[RESTRICTED]` on a separate first line. The request stops before the model step. Test only fictional data.
+Open the actual chat interface. Choose **Meeting**, select a provider and send. The address becomes `[EMAIL]` and the recorded answer appears. Send **Block** next, then open **Audit** and click the new event. Use fictional text only. Reset or reload to restore the sample workspace.
+
+[View the admin console](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=en&admin=1) · [Inspect a message step by step](https://ted-h-com.github.io/Control-AI-Chat/demo/lab.html?lang=en)
 
 > The demo runs selected project detectors in your browser. Only the fixed reminder has prerecorded model replies. Edits stay local. The audit trail, budget and key controls are illustrative. No live inference, paid usage, multi-model runs, uploads, tools, account management, real key issuance or persistent storage. Venice, OpenRouter and NVIDIA are available for self-hosting only. The checks can miss sensitive text.
 

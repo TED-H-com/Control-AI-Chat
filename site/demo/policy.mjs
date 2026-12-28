@@ -1138,5 +1138,6 @@ async function inspect(text, pass = "preflight") {
   }
 }
 export {
-  inspect
+  inspect,
+  rules
 };

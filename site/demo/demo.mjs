@@ -12,6 +12,7 @@ const param = '?lang=' + (lang === 'zh' ? 'zh-TW' : lang);
 document.documentElement.lang = lang === 'zh' ? 'zh-Hant' : lang;
 document.title = t('title') + ' · Control AI Chat';
 $('home').href = '../' + (lang === 'ja' ? '?lang=en' : param);
+$('workspace').href = './' + param;
 $('tour').href = 'tour.html' + param;
 $('language').value = lang;
 $('language').onchange = () => { location.search = '?lang=' + $('language').value; };

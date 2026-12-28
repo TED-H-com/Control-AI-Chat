@@ -5,9 +5,11 @@
 <!-- demo:start -->
 チーム向けの自社運用型 AI チャットと API ゲートウェイです。送信前に本文を検査し、グループごとにモデルを許可して、予算の確保と判断の記録を一元化します。
 
-**[ログインせずに試す](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=ja)** · [8 ステップの図解](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=ja) · [プロジェクトサイト](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [Docker で導入](docs/DEPLOY.md#the-short-path)
+**[ログイン不要のチャット体験](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=ja)** · [8 ステップの図解](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=ja) · [プロジェクトサイト](https://ted-h-com.github.io/Control-AI-Chat/?lang=en) · [Docker で導入](docs/DEPLOY.md#the-short-path)
 
-会議の案内で、メールアドレスが `[EMAIL]` に変わる様子と 4 社の収録済み回答を確認できます。先頭に `[RESTRICTED]` だけの行を追加すると、モデルの手前で止まります。架空のデータでお試しください。
+実際のチャット画面で「会議案内」とプロバイダーを選んで送信します。メールアドレスが `[EMAIL]` に変わり、収録済みの回答が表示されます。次に「機密文書」を送り、「監査」で最新の記録を開いて遮断したルールを確認します。架空のデータでお試しください。リセットまたは再読み込みで初期状態に戻ります。
+
+[管理画面を見る](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=ja&admin=1) · [検査の詳細を見る](https://ted-h-com.github.io/Control-AI-Chat/demo/lab.html?lang=ja)
 
 > デモでは一部の検出器をブラウザーで実行します。収録済み回答は固定の会議例に限ります。編集した文章は端末内で処理します。監査、予算、キーは模擬動作です。リアルタイム推論、課金、複数モデル処理、アップロード、ツール、アカウント管理、実際のキー発行、永続保存は無効です。Venice、OpenRouter、NVIDIA は自社運用時のみ利用できます。検出には見落としもあります。
 

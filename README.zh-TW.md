@@ -5,9 +5,11 @@
 <!-- demo:start -->
 一套給團隊自架的 AI 聊天室與 API 閘道。訊息送出前先檢查，依群組指定可用模型，預留費用並集中記錄處置結果。
 
-**[免登入，直接試用](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=zh-TW)** · [看八步圖解](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=zh-TW) · [專案網站](https://ted-h-com.github.io/Control-AI-Chat/?lang=zh-TW) · [用 Docker 自架](docs/DEPLOY.md#the-short-path)
+**[免登入體驗聊天室](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=zh-TW)** · [看八步圖解](https://ted-h-com.github.io/Control-AI-Chat/demo/tour.html?lang=zh-TW) · [專案網站](https://ted-h-com.github.io/Control-AI-Chat/?lang=zh-TW) · [用 Docker 自架](docs/DEPLOY.md#the-short-path)
 
-從會議提醒開始，看信箱如何變成 `[EMAIL]`，再切換四家模型閱讀預錄回覆。接著把 `[RESTRICTED]` 獨立放在第一行，請求就會在模型步驟前停下。請只用虛構資料。
+直接進入實際的聊天室。點「會議提醒」，選一家供應商並按「送出」，看信箱變成 `[EMAIL]` 和該模型的預錄回答。再送一次「機密文件」，進「稽核紀錄」點開最新一筆，查看攔下訊息的規則。請只用虛構資料。按「重設」或重新整理即可還原示範工作區。
+
+[試看管理後台](https://ted-h-com.github.io/Control-AI-Chat/demo/?lang=zh-TW&admin=1) · [逐步查看檢查細節](https://ted-h-com.github.io/Control-AI-Chat/demo/lab.html?lang=zh-TW)
 
 > 示範頁在瀏覽器執行專案的部分偵測器。只有固定的會議範例提供模型預錄回覆，自訂文字留在本機。稽核、額度與金鑰均為模擬。未開放即時推論、付費呼叫、多模型協作、上傳、工具、帳號管理、真實金鑰核發及永久儲存。Venice、OpenRouter、NVIDIA 僅自架版提供。偵測可能漏判。
 

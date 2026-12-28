@@ -1,0 +1,41 @@
+#root{display:flex;flex-direction:column;height:100dvh;min-height:0}
+.demo-app{flex:1;min-height:0;overflow:auto}
+.demo-app .ui-app{height:100%}
+.demo-app .ui-admin{min-height:100%}
+.demo-bar{font:500 13px/1.45 system-ui,sans-serif;background:#11233f;color:#fff}
+.demo-links,.demo-templates,.demo-hints,.demo-hints label{display:flex;align-items:center;gap:6px}
+.demo-links,.demo-hints{padding:6px 16px;flex-wrap:wrap}
+.demo-links strong{color:#a5f4d6;text-transform:uppercase;letter-spacing:.08em;padding-right:7px}
+.demo-bar button,.demo-bar a{font:inherit;color:inherit;background:none;border:1px solid transparent;border-radius:7px;padding:5px 9px;cursor:pointer;white-space:nowrap;text-decoration:none}
+.demo-links :is(button,a):hover,.demo-links button[aria-pressed=true]{background:#365382}
+.demo-bar :focus-visible{outline:2px solid currentColor}
+.demo-spacer{flex:1}
+.demo-details{font:400 16px/1.6 system-ui,sans-serif;max-width:min(460px,92vw);color:var(--text);background:var(--bg);border:none;border-radius:12px;padding:24px}
+.demo-details h2{font-size:20px;margin:0}
+.demo-details::backdrop{background:#081c38a8}
+.demo-details button{color:white;background:#254c8b;padding:8px 18px}
+.demo-details button:focus-visible{outline:2px solid var(--text);outline-offset:3px}
+.demo-hints{background:#eaf2ff;color:#254564;border-bottom:1px solid #cbdcf0;gap:12px}
+.demo-hints span{flex:1;min-width:180px}
+.demo-templates button{background:white;border-color:#c7d8f1;color:#164d96}
+.demo-templates button:hover{background:#d4e6ff}
+.demo-hints label{cursor:pointer;white-space:nowrap}
+.demo-hints input{appearance:auto;width:16px;height:16px;accent-color:#2757a8}
+.demo-app .ui-mfa,.demo-app .ui-mfa+section+section,.demo-app .ui-attach-button{display:none}
+@media(max-width:760px){
+ .demo-bar{font-size:12px}
+ .demo-app .ui-entry{--entry-padding:12px}
+ .demo-app .ui-date-rule{padding-top:4px}
+ .demo-links,.demo-hints{padding:5px 9px;gap:4px}
+ .demo-bar button,.demo-bar a{padding:5px 6px}
+ .demo-links strong,.demo-links a:last-of-type,.demo-spacer{display:none}
+ .demo-links{justify-content:space-between}
+ .demo-templates{gap:4px;width:100%}
+ .demo-hints span{font-size:11px}
+ .demo-templates button{flex:1}
+}
+@media(max-width:430px){
+ .demo-hints label{font-size:11px;gap:3px}
+ .demo-links{padding-inline:6px;gap:0}
+ .demo-links :is(button,a){padding-inline:4px}
+}

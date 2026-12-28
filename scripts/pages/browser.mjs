@@ -17,7 +17,7 @@ try {
     page.on('response',r=>{if(r.status()>=400)errors.push(r.status()+' '+r.url())});
     page.on('request',r=>{
       requests.push(r.url());
-      if(r.method()!=='GET'||!r.url().startsWith(base.href)) errors.push('external or non-GET request');
+      if(['fetch','xhr','eventsource'].includes(r.resourceType())||r.method()!=='GET'||!r.url().startsWith(base.href)) errors.push('external or non-GET request');
     });
     async function fit(){
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1 &&
@@ -33,6 +33,93 @@ try {
     }else await page.goto(base+'demo/'+url);
     await page.waitForLoadState('networkidle');
     assert.equal(page.url(),base+'demo/'+url);
+    const composer='.ui-composer textarea';
+    await $(composer).waitFor();
+    assert.equal(await $('html').getAttribute('lang'),lang);
+    await fit();
+    await $('.ui-timeline [data-stamp-kind=redact]').first().click();
+    await $('[data-receipt-kind=redact]:visible').waitFor();
+    async function send(item){
+      if(typeof item==='number')await $('.demo-templates button').nth(item).click();
+      else await $(composer).fill(item);
+      await $('.ui-send-button').click();
+    }
+    await $('.demo-limits').click();
+    await $('.demo-details[open]').waitFor();
+    await page.keyboard.press('Escape');
+    const first=requests.length;
+    const selection=$('.ui-composer select').first();
+    assert.equal(await selection.locator('option[value=multi_model]').isDisabled(),true);
+    for(const vendor of [...providers.slice(1),providers[0]]){
+      await selection.selectOption({label:vendor.name});
+      await send(0);
+      const reply=vendor.replies[lang==='zh-TW'?'zh':lang];
+      const row=$('.ui-entry').last().locator('.ui-response-row');
+      await row.getByText(vendor.model,{exact:true}).first().waitFor();
+      const actual=await row.locator('.ui-message-content').innerText();
+      assert.equal(actual.replace(/\s/g,''),reply.replace(/\s/g,''));
+    }
+    await send('Testing · visitor@workspace.invalid');
+    await $('.ui-prompt-row').getByText('Testing · [EMAIL]',{exact:true}).waitFor();
+    assert.doesNotMatch(await $('.ui-timeline').innerText(),/@workspace\.invalid|mia@studio/);
+    await send(2);
+    await $('dialog[open] button').last().click();
+    await $('[data-stamp-kind=warn]').waitFor();
+    await send(3);
+    await $('[data-receipt-kind=require_approval]:visible').waitFor();
+    await send(1);
+    await $('[data-receipt-kind=block]:visible').waitFor();
+    await $('.demo-hints input').check();
+    await send(0);
+    await $('[data-receipt-kind=failure]').waitFor();
+    await $('.demo-hints input').uncheck();
+    await fit();
+    const nav=$('.demo-links button');
+    await nav.nth(2).click();
+    await $('tbody tr').nth(11).waitFor();
+    assert.doesNotMatch(await $('tbody').innerText(),/Testing|@workspace\.invalid|mia@studio/);
+    await $('tbody tr').nth(1).click();
+    await $('[role=dialog],dialog[open]').first().waitFor();
+    await page.keyboard.press('Escape');
+    await fit();
+    await nav.nth(1).click();
+    await $('.ui-admin').getByText(providers[0].model,{exact:true}).first().waitFor();
+    if(width>=1280){
+      for(const area of ['policies','custom-terms','compliance','detectors','violations','audit','analytics','models','providers','budgets','retention']){
+        await $('.demo-app a[href="/admin/'+area+'"]').first().click();
+        await $('tbody tr').first().waitFor();
+        assert.equal(await $('[role=alert]:visible').count(),0,area);
+        await fit();
+      }
+    }
+    await nav.first().click();
+    await $('[data-receipt-kind=block]:visible').waitFor();
+    if(width>=1280){
+      await $('.ui-sidebar-footer button').nth(1).click();
+      const keys=$('.ui-settings-section').filter({hasText:providers[0].model});
+      await keys.locator('button').first().click();
+      assert.match(await keys.locator('input').inputValue(),/^DEMO-ONLY-/);
+      await keys.locator('button').nth(1).click();
+      await keys.locator('button').last().click();
+      await keys.locator('code').waitFor({state:'detached'});
+    }
+    assert.ok(requests.slice(first).every(u=>u.endsWith('.woff2')),'interaction sent data');
+    await nav.last().click();
+    await $('.ui-timeline [data-stamp-kind=redact]').waitFor();
+    assert.equal(await $('.ui-entry').count(),1);
+    if(width>=1280){
+      await $('.ui-new-chat').click();
+      await send('This tab only');
+      await $('.ui-prompt-row').getByText('This tab only',{exact:true}).waitFor();
+      await nav.nth(1).click();
+      await $('.ui-admin').waitFor();
+      await nav.first().click();
+      await $('.ui-prompt-row').getByText('This tab only',{exact:true}).waitFor();
+      await page.goto(base+'demo/'+url+'&admin=1');
+      await $('.ui-admin').waitFor();
+    }
+    await $('.demo-links a[href^="lab.html"]').click();
+    await page.waitForLoadState('networkidle');
     assert.equal(await $('html').getAttribute('lang'),lang==='zh-TW'?'zh-Hant':lang);
     await fit();
     const count=requests.length;
@@ -90,7 +177,10 @@ try {
       assert.ok(await $('article').evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1));
     }
     await $('#play').click();
-    await $('#playback').waitFor();
+    await $(composer).waitFor();
+    await page.goto(base+'demo/'+url+'#guide');
+    await $('#topics details').first().waitFor();
+    assert.equal(page.url(),base+'demo/lab.html'+url+'#guide');
     assert.deepEqual(errors,[]);
     console.log(width,lang,'passed');
     await page.close();

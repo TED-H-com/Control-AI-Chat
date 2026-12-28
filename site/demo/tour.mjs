@@ -10,7 +10,7 @@ document.title = tr(...labels.tour)+' · Control AI Chat';
 $('return').href = $('play').href = './'+param;
 $('return').textContent = $('play').textContent = tr('Try the demo →','免登入試用 →','デモを試す →');
 $('guide').textContent = tr(...labels.guide);
-$('guide').href = './'+param+'#guide';
+$('guide').href = 'lab.html'+param+'#guide';
 $('home').href = '../'+(lang === 'ja' ? '?lang=en' : param);
 $('language').value = lang;
 $('language').onchange = () => { location.search = '?lang=' + $('language').value; };

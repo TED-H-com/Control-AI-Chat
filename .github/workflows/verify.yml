@@ -49,6 +49,11 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Check the public demo
+        run: |
+          node --test ../scripts/pages/test.mjs
+          node ../scripts/pages/readmes.mjs --check
+          node demo/build.mjs
 
   installer:
     name: Installer contract

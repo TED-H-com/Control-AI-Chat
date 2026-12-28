@@ -54,8 +54,8 @@ test('localized guides cover every admin screen and the demo cannot connect to a
   for(const route of screens) assert.ok(routes.has(route), route);
   const translated = [...Object.values(labels), ...guide.flatMap(g => [g.title,...g.entries.flatMap(e=>e.slice(1))])];
   for (const strings of translated) assert.ok(strings.length===3 && strings.every(t=>t.trim()));
-  for (const page of ['index','tour']) {
-    const html = load('site/demo/'+page+'.html');
+  for (const page of ['web/demo/index.html','site/demo/lab.html','site/demo/tour.html']) {
+    const html = load(page);
     assert.match(html,/connect-src 'none'/);
     for (const [,key] of html.matchAll(/data-label="(.*?)"/g)) assert.ok(Object.hasOwn(labels,key),key);
   }
