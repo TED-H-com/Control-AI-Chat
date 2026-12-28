@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Control AI Chat · Interactive demo</title>
+  <meta name="description" content="Try the preflight checks, see redaction and blocking, and compare recorded replies. No login. Your text stays in the browser.">
+  <link rel="icon" href="../favicon.svg">
+  <link rel="stylesheet" href="demo.css">
+  <script type="module" src="demo.mjs"></script>
+</head>
+<body>
+<header><nav>
+  <a class="brand" href="../" id="home"><img src="../logo.svg" width="36" height="36" alt="">Control AI Chat</a>
+  <a href="tour.html" id="tour" data-label="tour"></a>
+  <a href="#guide" data-label="guide"></a>
+  <a id="repo" href="https://github.com/TED-H-com/Control-AI-Chat">GitHub ↗</a>
+  <select id="language" aria-label="Language · 語言 · 言語"><option value="en">EN</option><option value="zh">繁中</option><option value="ja">日本語</option></select>
+</nav></header>
+<main>
+<noscript>Enable JavaScript for local checks. 互動檢查需啟用 JavaScript。JavaScript を有効にしてください。</noscript>
+<div class="intro">
+  <div><div class="tag" data-label="tag"></div><h1 data-label="title"></h1></div>
+  <p data-label="summary"></p>
+</div>
+<div class="workspace">
+  <section class="compose">
+    <div class="bar"><h2><label for="entry" data-label="input"></label></h2><button class="quiet" id="reset" data-label="reset"></button></div>
+    <div class="choices" id="cases"></div>
+    <div class="editor">
+      <textarea id="entry" rows="5" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="800" aria-describedby="hint"></textarea>
+      <div class="bar"><span class="count" id="length"></span><button class="primary" id="run" data-label="run"></button></div>
+    </div>
+    <p class="sub" id="hint" data-label="hint"></p>
+    <fieldset><legend data-label="simulate"></legend>
+      <label><input type="checkbox" id="over"><span data-label="over"></span></label>
+      <label><input type="checkbox" id="revoked"><span data-label="revoked"></span></label>
+    </fieldset>
+  </section>
+  <section class="receipt" aria-live="polite" aria-atomic="true" id="receipt">
+    <div class="bar"><h2 data-label="decision"></h2><strong id="status"></strong></div>
+    <p id="explain"></p>
+    <div class="steps" id="steps"></div>
+    <div id="previewArea"><h3 data-label="preview"></h3><p class="content" id="preview"></p></div>
+    <button id="confirm" class="primary" hidden data-label="confirm"></button>
+    <div id="playback" hidden>
+      <h3 data-label="recorded"></h3><div class="choices" id="vendors"></div>
+      <p id="reply" class="content"></p>
+      <div class="sub" id="model"></div>
+    </div>
+    <p id="note" class="sub"></p>
+    <button id="restore" hidden data-label="restore"></button>
+  </section>
+</div>
+<section class="audit">
+  <div class="bar"><h2 data-label="audit"></h2><button id="download" data-label="download"></button></div>
+  <p class="sub" data-label="events"></p><ol id="log"></ol>
+</section>
+<section class="bounds">
+  <h2 data-label="bounds"></h2><p data-label="disabled"></p>
+  <details><summary data-label="prices"></summary><p data-label="basis"></p><ul id="pricing"></ul></details>
+</section>
+<section id="guide"><div class="tag">Control AI Chat / MIT</div><h2 data-label="guide"></h2><p data-label="permissions"></p><div id="topics"></div></section>
+<footer><a id="setup" data-label="install" href="https://github.com/TED-H-com/Control-AI-Chat/blob/main/docs/DEPLOY.md"></a><a href="#home" data-label="top"></a></footer>
+</main>
+</body></html>
